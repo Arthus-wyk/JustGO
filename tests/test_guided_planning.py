@@ -9,7 +9,6 @@ from service.travel.guide import analyze_guide, recognize_guide
 from service.travel import guide
 from service.travel.itinerary_audit import audit_plan
 from service.mcp import server as mcp_server
-from agent.chat.prompts import build_system_prompt
 
 
 FORM = {
@@ -321,14 +320,6 @@ class GuidedPlanningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             planning.record_purchase(self.prepared_plan(), {"reference_id": "fake", "actual_total": 100})
 
-    def test_chat_prompt_uses_guided_anchors_and_purchase_state(self):
-        plan = planning.draft_itinerary(self.prepared_plan())
-        outbound = plan["planning"]["selected_transport"]["outbound"]
-        plan = planning.record_purchase(plan, {"reference_id": outbound, "actual_total": 600})
-        prompt = build_system_prompt(plan)
-        self.assertIn("上海的家", prompt)
-        self.assertIn("600", prompt)
-        self.assertIn("guided planning", prompt.lower())
 
     def test_chat_date_edit_invalidates_candidates_without_losing_purchase(self):
         plan = planning.draft_itinerary(self.prepared_plan())

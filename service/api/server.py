@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import WebSocket, WebSocketDisconnect, BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
+from fastapi import WebSocket, WebSocketDisconnect, Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
@@ -33,7 +33,6 @@ from service.travel.planning import create_draft, itinerary_sheet
 from service.travel.map_planning import day_map, roadbook_map
 from service.storage import planning_jobs, review_undo
 from service.travel.review import REVIEW_ACTIONS, save_review_action
-from service.travel.generation_jobs import execute_job
 from service.integrations.travel_amap import place_photo_url, retry_amap_call
 from service.mcp.server import amap_search_places
 from service.storage.travel_db import read_map_cache
@@ -370,16 +369,14 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
         return {"models": AVAILABLE_MODELS, "default": AVAILABLE_MODELS[0]}
 
     @app.post("/api/plans/{plan_id}/generation")
-    def generate_from_guide(plan_id: str, background: BackgroundTasks, payload: dict = Body(...), retry: bool = False):
+    def generate_from_guide(plan_id: str, payload: dict = Body(...), retry: bool = False):
         if not isinstance(payload.get("text", ""), str) or len(payload.get("text", "")) > 20000:
             raise ValueError("攻略文字最长 20000 字")
         if not payload.get("image_base64") and not payload.get("text", "").strip():
             raise ValueError("请上传攻略图片或填写攻略文字")
         if "model" in payload:
             validate_model(payload["model"])
-        job_id, plan = planning_jobs.create_job(plan_id, payload, retry=retry)
-        if plan is not None:
-            background.add_task(execute_job, plan_id, job_id, plan, payload, retry=retry)
+        job_id, _ = planning_jobs.create_job(plan_id, payload, retry=retry)
         return {"success": True, "job_id": job_id}
 
     @app.get("/api/plans/{plan_id}/generation")

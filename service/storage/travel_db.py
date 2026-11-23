@@ -364,13 +364,17 @@ def list_plan_summaries() -> tuple[list[dict[str, Any]] | None, dict[str, Any] |
 
 def delete_plan(plan_id: str) -> tuple[int | None, dict[str, Any] | None]:
     try:
-        ensure_schema()
-        with connect() as conn:
+        from service.storage import planning_jobs
+        planning_jobs.ensure_jobs()
+        with planning_jobs.transaction() as conn:
             with conn.cursor() as cursor:
                 deleted = cursor.execute(
                     "DELETE FROM travel_plans WHERE plan_id = %s",
                     (plan_id,),
                 )
+                cursor.execute("DELETE FROM planning_jobs WHERE plan_id=%s", (plan_id,))
+                cursor.execute("DELETE FROM planning_job_leases WHERE plan_id=%s", (plan_id,))
+                cursor.execute("DELETE FROM planning_job_checkpoints WHERE plan_id=%s", (plan_id,))
     except Exception as exc:
         return None, database_error(exc)
 

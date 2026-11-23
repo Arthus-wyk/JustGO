@@ -1,182 +1,161 @@
-import asyncio
-import json
 import unittest
-from collections import Counter
-from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent.chat.schemas.tasks import TaskResult
-from agent.chat.review.workflow import ClarificationReply, ReviewContext, ReviewRequest, run_review_turn
-from agent.tools.context import ToolContext
-from agent.tools.registry import ToolRegistry
-from agent.tools.schemas.inputs import ToolSpec
-from service.travel.review import save_review_action
-from service.storage.planning_jobs import PlanConflict
-from service.travel.review_interaction import ReviewInteractions
-from agent.tools.implementations.review import _best_place_insertion
+from agent.chat.review.edit_tools import PreviewRequest, _prepare
+from agent.chat.review.evidence import EvidenceLedger, ReviewScope
+from service.travel.planning import create_draft
+from service.travel.review import preview_review_action, save_review_action
+from service.storage.planning_jobs import PlanConflict, fingerprint
+from service.storage.review_undo import EditIntent
+from tests.live_review_actions import public_review_plan
 
 
-class ReviewWorkflowTest(unittest.IsolatedAsyncioTestCase):
-    async def run_turn(self, decisions, *, handlers=None, save=False, allowed=False,
-                       version="v1", timeout=5, request=None, preview_accepted=True):
-        self.writes, self.visible, self.model_inputs = [], [], []
-        responses = iter(decisions)
-        snapshot = {"plan_version": "v1", "stage": "review"}
-
-        async def fake_model(**kwargs):
-            self.visible.extend(tool["function"]["name"] for tool in kwargs["tools"])
-            self.model_inputs.append(json.loads(kwargs["messages"][1]["content"]))
-            decision = next(responses)
-            if decision is None:
-                await asyncio.Event().wait()
-            calls = decision.get("calls", [])
-            references = {}
-            for message in kwargs["messages"]:
-                if message["role"] == "tool":
-                    data = json.loads(message["content"]).get("data") or {}
-                    if data.get("artifact_ref"):
-                        references[f"{data['task_id']}:v{data['task_version']}"] = data["artifact_ref"]
-            for call in calls:
-                extra = call["function"]["arguments"].get("extra_data", {})
-                extra["artifact_refs"] = [references.get(ref, ref) for ref in extra.get("artifact_refs", [])]
-            content = {"kind": "answer", "message": "审核结果", "question": None,
-                       "options": [], "candidate_groups": [], **decision}
-            response = SimpleNamespace(message=SimpleNamespace(
-                content="" if calls else json.dumps(content), tool_calls=calls))
-            return response, kwargs["messages"], None
-
-        async def read(args, context):
-            return snapshot
-
-        async def write(args, context):
-            self.writes.append(args)
-            return {**snapshot, "plan_version": "v2"}
-
-        async def preview(args, context):
-            return {**snapshot, "accepted": preview_accepted}
-
-        def registry(plan_id, *, writable=False):
-            specs = [ToolSpec("get_review_context", "", {"type": "object"}, read),
-                     ToolSpec("preview_review_changes", "", {"type": "object"}, preview)]
-            if writable:
-                specs.append(ToolSpec("apply_review_changes", "", {
-                    "properties": {"operations": {"type": "array"}}}, write,
-                    required_permission="review:write"))
-            return ToolRegistry(specs)
-
-        async def rewrite(**kwargs):
-            return {"original_text": kwargs["text"], "rewritten_text": kwargs["text"],
-                    "references": [], "unresolved_references": []}
-
-        context = ReviewContext("plan", version, None, "mock", save_requested=save,
-            tool_context=ToolContext(permissions=frozenset({"review:write"} if allowed else ())),
-            handlers=handlers or {}, timeout_seconds=timeout)
-        with patch("agent.chat.review.workflow.review_registry", registry), patch(
-            "agent.chat.runtime.nodes.llm.request_model_with_retry", fake_model
-        ), patch("agent.chat.review.workflow.rewrite_request", rewrite):
-            return await run_review_turn(request or ReviewRequest("审核当前路线"), context)
-
-    @staticmethod
-    def delegate(key="edit", role="build_edits", task="调整行程", refs=(), retry=None):
-        args = {"task_id": key, "role": role, "task": task,
-                "extra_data": {"facts": "", "artifact_refs": list(refs)}}
-        if role == "search_places":
-            args["search_scope"] = {"category": "attraction", "day": None, "selection_count": None}
-        if retry:
-            args["_retry_of"] = retry
-        return {"calls": [{"function": {"name": "delegate_task", "arguments": args}}]}
-
-    async def test_clarification_pauses_and_resumes_with_selected_or_custom_answer(self):
-        message, question = "把博物馆延后", "博物馆要延到什么时候？"
-        result = await self.run_turn([{"kind": "clarify", "question": question,
-                                      "options": ["延后一小时", "移到当天最后"]}], request=ReviewRequest(message))
-        self.assertEqual(result.status, "clarify")
-        self.assertTrue(result.clarification.prompt.allow_custom)
-        self.assertFalse(self.writes)
-        for reply, answer in ((ClarificationReply(option_index=0), "延后一小时"),
-                              (ClarificationReply(custom_text="当天 16:00"), "当天 16:00")):
-            async def audit(*args):
-                return TaskResult("completed", {"context": {"checked": True}})
-            resumed = await self.run_turn([self.delegate("audit", "audit_route"), {}],
-                handlers={"audit_route": audit}, request=ReviewRequest(message, result.clarification, reply))
-            self.assertEqual(resumed.status, "answer")
-            evidence = self.model_inputs[0]["extra_data"]["request_context"]
-            self.assertEqual(evidence["original_text"], message)
-            self.assertNotIn("original_text", evidence["rewrite"])
-            self.assertEqual(evidence["clarification_answers"], [{"question": question, "answer": answer}])
-            self.assertNotIn("semantic", evidence)
-
-    async def test_answer_proposal_and_single_authorized_commit(self):
-        operations = [{"action": "remove_activity", "payload": {"item_id": "A"}}]
-        async def handler(*args):
-            return TaskResult("completed", {"kind": "changes", "operations": operations})
-        for save, allowed, expected in ((False, True, "proposal"), (True, False, "failed"), (True, True, "saved")):
-            result = await self.run_turn([self.delegate(), {"kind": "changes"}],
-                handlers={"build_edits": handler}, save=save, allowed=allowed)
-            self.assertEqual(result.status, expected)
-            self.assertEqual(len(self.writes), int(expected == "saved"))
-            self.assertNotIn("apply_review_changes", self.visible)
-        result = await self.run_turn([{}, {}])
-        self.assertEqual(result.status, "failed")
-        self.assertFalse(self.writes)
-
-    async def test_unverified_parent_operations_never_save(self):
-        result = await self.run_turn([{"kind": "changes", "operations": []}], save=True, allowed=True)
-        self.assertEqual(result.status, "failed")
-        self.assertFalse(self.writes)
-
-    async def test_old_version_and_model_timeout(self):
-        result = await self.run_turn([], version="stale")
-        self.assertEqual((result.status, result.plan_version), ("conflict", "v1"))
-        result = await self.run_turn([None], timeout=0.01)
-        self.assertEqual(result.status, "failed")
-        self.assertFalse(self.writes)
-
-    async def test_trial_rejection_preserves_verified_evidence(self):
-        operations = [{"action": "remove_activity", "payload": {"item_id": "A"}}]
-        place = {"place_id": "park", "name": "公园"}
-        async def handler(*args):
-            return TaskResult("completed", {"kind": "changes", "operations": operations,
-                                           "places": [place], "routes": [{"duration": "600s"}]})
-        result = await self.run_turn([self.delegate(), {"kind": "changes"}],
-            handlers={"build_edits": handler}, preview_accepted=False)
-        self.assertEqual(result.status, "failed")
-        self.assertEqual(result.progress["routes"], [{"duration": "600s"}])
-        self.assertEqual(result.places, [place])
-        self.assertTrue(result.progress["remaining"])
-
-    async def test_invalid_native_delegation_runs_no_handlers(self):
-        async def handler(*args):
-            self.fail("invalid delegation reached handler")
-        invalid = self.delegate(role="unknown")
-        result = await self.run_turn([invalid, {}], handlers={"audit_route": handler})
-        self.assertEqual(result.status, "failed")
-        self.assertFalse(self.writes)
-
-    async def test_replan_reuses_independent_work_and_saves_current_proposal(self):
-        counts = Counter()
-        async def handler(task, dependencies, context):
-            counts[task.id] += 1
-            if task.id == "museum":
-                return TaskResult("completed", {"poi_id": task.input["goal"]})
-            if task.id == "station":
-                return TaskResult("completed")
-            self.assertEqual(set(dependencies), {"museum", "station"})
-            return TaskResult("completed", {"kind": "changes", "operations": [
-                {"action": "review_place", "payload": {"poi_id": dependencies["museum"].data["poi_id"]}}]})
-        first = self.delegate("museum", "search_places", "closed")
-        station = self.delegate("station", "audit_route", "核对交通")
-        first["calls"].extend(station["calls"])
-        result = await self.run_turn([first, self.delegate("museum", "search_places", "alternative"),
-            station, self.delegate(refs=("museum:v2", "station:v1")), {"kind": "changes"}],
-            handlers={role: handler for role in ("search_places", "audit_route", "build_edits")},
-            save=True, allowed=True)
-        self.assertEqual(result.status, "saved")
-        self.assertEqual(counts, {"museum": 2, "station": 1, "edit": 1})
-        self.assertEqual(self.writes[0]["operations"][0]["payload"]["poi_id"], "alternative")
 
 
 class ReviewAcceptanceTest(unittest.TestCase):
+    def test_mixed_crud_uses_selected_poi_and_preserves_requested_return(self):
+        """验证整组试算：真实候选引用、删除、预算和固定返程使用同一版基线。"""
+        plan = public_review_plan("preview")
+        plan["itinerary"][-1]["time_of_day"] = "15:00"
+        version = fingerprint(plan)
+        ledger = EvidenceLedger(ReviewScope("local", "preview", "conv", "run", version))
+        ref = "pl_" + "a" * 32
+        ledger.candidate_groups[ref] = {"category": "food", "anchor_item_id": "guided-1-wulin-square"}
+        ledger.map_sources[ref] = "restaurant-id"
+        request = PreviewRequest.model_validate({"plan_version": version, "keep_times": ["home-end"], "operations": [
+            {"action": "remove_activity", "item_id": "guided-1-hangzhou-tower"},
+            {"action": "review_place", "item_id": "guided-1-wulin-square", "place_id": ref,
+             "category": "food", "duration_minutes": 60, "time_of_day": "11:30", "new_item_ref": "new_lunch"},
+            {"action": "update_activity", "item_id": "new_lunch", "estimated_cost": 80},
+            {"action": "update_activity", "item_id": "new_lunch", "visit_tips": "提前预约"},
+            {"action": "update_budget", "budget": 6200},
+        ]})
+        place = {"place_id": "restaurant-id", "name": "公开测试餐厅", "address": "杭州",
+                 "latitude": 30.27, "longitude": 120.16}
+        with patch("service.travel.map_planning.lookup_review_place", return_value=place) as lookup, \
+                patch("service.config.AMAP_API_KEY", ""):
+            with self.assertRaisesRegex(ValueError, "先让用户"):
+                _prepare(plan, ledger, frozenset(), request)
+            lookup.assert_not_called()
+            draft = _prepare(plan, ledger, frozenset({ref}), request)
+        lookup.assert_called_once_with("restaurant-id")
+        self.assertEqual(draft.updated["budget"], 6200)
+        self.assertNotIn("hangzhou-tower", {stop.get("reference_id") for stop in draft.updated["itinerary"]})
+        stop = next(stop for stop in draft.updated["itinerary"] if stop["category"] == "food")
+        self.assertEqual((stop["time_of_day"], stop["duration_minutes"], stop["place"]["place_id"]),
+                         ("11:30", 60, "restaurant-id"))
+        self.assertEqual(stop["estimated_cost"], 80)
+        self.assertEqual(stop["visit_tips"], "提前预约")
+        self.assertIn(80, [change.get("after") for change in draft.block["changes"]])
+        self.assertIn("提前预约", [change.get("after") for change in draft.block["changes"]])
+        self.assertEqual(draft.updated["itinerary"][-1]["time_of_day"], "15:00")
+        self.assertEqual(fingerprint(plan), version)
+
+    def test_linked_activity_reschedules_only_legacy_tail_and_keeps_return(self):
+        items = [
+            {"day": 1, "item_id": "other-day", "time_of_day": "11:00", "duration_minutes": 30,
+             "category": "attraction"},
+            {"day": 2, "item_id": "101", "time_of_day": "09:30", "duration_minutes": 90,
+             "reference_id": "visit", "category": "attraction"},
+            {"day": 2, "item_id": "meal", "time_of_day": "11:07", "duration_minutes": 60,
+             "category": "food"},
+            {"day": 2, "item_id": "return", "time_of_day": "20:00", "duration_minutes": 0,
+             "category": "hotel_anchor", "anchor_role": "end"},
+        ]
+        plan = {"plan_id": "plan", "budget": 10000, "itinerary": items, "routes": [
+            {"origin_item_id": "101", "destination_item_id": "meal", "duration_minutes": 7},
+            {"origin_item_id": "meal", "destination_item_id": "return", "duration_minutes": 15},
+        ], "planning": {"stage": "review", "activities": [{"id": "visit", "duration_minutes": 90}]}}
+        version = fingerprint(plan)
+        intent = EditIntent("action", "local", "conversation", version, "activity", "visit")
+        payload = {"plan_version": version, "operations": [{"action": "update_activity", "payload": {
+            "activity_id": "visit", "duration_minutes": 120, "visit_tips": "", "estimated_cost": 0,
+        }}]}
+        manual_payload = {**payload, "operations": [
+            {"action": "update_activity", "payload": {**payload["operations"][0]["payload"], "duration_minutes": 600}},
+            *payload["operations"],
+        ]}
+        with patch("service.travel.review.audit_plan", return_value={"issues": []}), \
+                patch("service.travel.review.run_planning_action") as global_reflow, \
+                patch("service.travel.review.review_undo.save", side_effect=lambda _, __, saved: (saved, {})):
+            saved = save_review_action(plan, "review_changes", payload, intent=intent)["plan"]
+            preview = preview_review_action(plan, "review_changes", manual_payload)["plan"]
+            mixed = preview_review_action(plan, "review_changes", {**manual_payload, "operations": [
+                *manual_payload["operations"], {"action": "update_budget", "payload": {"budget": 0}},
+            ]})["plan"]
+            with self.assertRaisesRegex(ValueError, "固定的交通或返店时间"):
+                preview_review_action(plan, "review_changes", {**payload, "operations": manual_payload["operations"][:1]})
+            global_reflow.assert_not_called()
+        self.assertEqual(saved, preview)
+        self.assertEqual(mixed, {**preview, "budget": 0})
+        self.assertEqual([stop["time_of_day"] for stop in saved["itinerary"]], ["11:00", "09:30", "11:37", "20:00"])
+        self.assertEqual(saved["itinerary"][1]["duration_minutes"], 120)
+        self.assertEqual(saved["routes"], plan["routes"])
+        self.assertEqual(fingerprint(plan), version)
+
+    def test_legacy_batch_rejects_crossing_a_fixed_return_at_the_same_clock_time(self):
+        items = [{"day": 1, "item_id": str(index), "reference_id": str(index),
+                  "category": "attraction", "time_of_day": time, "duration_minutes": 30}
+                 for index, time in enumerate(("08:00", "09:00", "10:00", "15:30"))]
+        items.append({"day": 1, "item_id": "return", "category": "hotel_anchor", "anchor_role": "end",
+                      "time_of_day": "20:00", "duration_minutes": 0})
+        plan = {"plan_id": "plan", "budget": 10000, "itinerary": items, "planning": {
+            "stage": "review", "activities": [{"id": item["reference_id"]} for item in items[:-1]],
+        }, "routes": [
+            {"origin_item_id": origin["item_id"], "destination_item_id": destination["item_id"],
+             "duration_minutes": 30}
+            for origin, destination in zip(items, items[1:])
+        ]}
+        version = fingerprint(plan)
+        payload = {"plan_version": version, "operations": [
+            {"action": "update_activity", "payload": {"activity_id": str(index), "duration_minutes": 600,
+                                                      "visit_tips": "", "estimated_cost": 0}}
+            for index in range(3)
+        ]}
+        with patch("service.travel.review.audit_plan", return_value={}), \
+                patch("service.travel.review.get_plan", return_value=(plan, None)), \
+                patch("service.travel.review.planning_jobs.save_review_changes") as save:
+            with self.assertRaisesRegex(ValueError, "固定的交通或返店时间"):
+                save_review_action(plan, "review_changes", payload)
+            save.assert_not_called()
+        self.assertEqual(fingerprint(plan), version)
+
+    def test_zero_budget_on_legacy_plan_only_changes_budget(self):
+        plan = create_draft({"destination": "杭州", "departure_city": "上海", "start_date": "2026-12-01",
+                             "trip_days": 2, "travelers": 1, "budget": 10000}, "plan")
+        plan["planning"].update(stage="review", generation={"constraint_results": [{"cached": True}]})
+        version = fingerprint(plan)
+        payload = {"plan_version": version, "operations": [{"action": "update_budget", "payload": {"budget": 0}}]}
+        manual_payload = {**payload, "operations": [
+            {"action": "update_budget", "payload": {"budget": 9500}}, *payload["operations"],
+        ]}
+        expected = {**plan, "budget": 0}
+        intent = EditIntent("action", "local", "conversation", version, "budget")
+        with patch("service.travel.review.get_plan", return_value=(expected, None)), \
+                patch("service.travel.review.planning_jobs.save_review_changes") as save, \
+                patch("service.travel.review.review_undo.save", side_effect=lambda _, __, result: (result, {})):
+            preview = preview_review_action(plan, "review_changes", manual_payload)
+            manual = save_review_action(plan, "review_changes", manual_payload)
+            linked = save_review_action(plan, "review_changes", payload, intent=intent)
+            save.assert_called_once_with("plan", plan, expected, budget_only=True)
+        self.assertEqual(preview["plan"], expected)
+        self.assertEqual(manual["plan"], linked["plan"])
+        self.assertEqual(manual["audit"], linked["audit"])
+        self.assertEqual(fingerprint(plan), version)
+
+    def test_linked_save_cannot_bypass_version_check(self):
+        plan = {"plan_id": "plan", "budget": 10000, "planning": {"stage": "review"}}
+        intent = EditIntent("action", "local", "conversation", fingerprint(plan), "budget")
+        payload = {"plan_version": "old", "operations": [{"action": "update_budget", "payload": {"budget": 0}}]}
+        with patch("service.travel.review.review_undo.save") as save:
+            for link in (None, intent):
+                with self.assertRaises(PlanConflict):
+                    save_review_action(plan, "review_changes", payload, intent=link)
+                with self.assertRaisesRegex(ValueError, "请选择列表中的模型"):
+                    save_review_action(plan, "review_changes", {**payload, "plan_version": intent.plan_version,
+                                                                "model": "unsupported"}, intent=link)
+            save.assert_not_called()
+
     def test_new_high_issue_prevents_persistence(self):
         original = {"plan_id": "plan"}
         issue = {"type": "time_conflict", "severity": "high", "target": 1}
@@ -188,53 +167,3 @@ class ReviewAcceptanceTest(unittest.TestCase):
         self.assertFalse(result["accepted"])
         self.assertEqual(result["blocking_issues"], [issue])
         save.assert_not_called()
-
-
-class ReviewInteractionTest(unittest.IsolatedAsyncioTestCase):
-    """验证候选点击会恢复到同一份草稿并只消费一次。"""
-
-    async def test_place_card_resumes_original_request_on_draft(self):
-        """用模拟 Agent 验证动作绑定、续跑和草稿增量。"""
-        interactions = ReviewInteractions()
-        draft = {"planning": {"stage": "review"}, "itinerary": [{"item_id": "pending-edit"}]}
-        payload = {"message": "添加博物馆", "plan_version": "v1", "draft_revision": 3,
-                   "operations": [{"action": "update_budget", "payload": {"budget": 500}}]}
-        operations = [{"action": "review_place", "payload": {"poi_id": "poi"}}]
-        search = SimpleNamespace(status="answer", message="请选择", clarification=None,
-                                 places=[{"place_id": "poi", "name": "博物馆"}], snapshot=None, progress={}, candidate_groups=[{
-                                     "id": "museum", "label": "博物馆", "place_ids": ["poi"], "selection_count": 1}])
-        proposal = SimpleNamespace(status="proposal", message="可加入", clarification=None, places=[],
-                                   operations=operations, snapshot={"draft_plan": {"itinerary": []}, "audit": {}}, progress={}, candidate_groups=[])
-        with patch("service.travel.review_interaction._load_draft", return_value=draft), patch(
-            "service.travel.review_interaction.create_model_client"
-        ), patch("service.travel.review_interaction.run_review_turn", side_effect=[search, proposal]) as run:
-            first = await interactions.run("plan", "mock", payload)
-            action = first["blocks"][0]["action_id"]
-            with self.assertRaises(PlanConflict):
-                await interactions.run("plan", "mock", {**payload, "action_id": action, "draft_revision": 4})
-            updated = await interactions.run("plan", "mock", {**payload, "action_id": action, "option_indexes": [0]})
-            request, context = run.call_args.args
-            self.assertEqual(request.message, "添加博物馆")
-            self.assertEqual(request.selection["places"][0]["place_id"], "poi")
-            self.assertEqual(context.draft["plan"], draft)
-            self.assertFalse(context.save_requested)
-            self.assertEqual((updated["status"], updated["operations"]), ("draft_updated", operations))
-            with self.assertRaises(PlanConflict):
-                await interactions.run("plan", "mock", {**payload, "action_id": action})
-
-    def test_insertion_chooses_shortest_accepted_candidate(self):
-        """验证试算会排除未通过审核的锚点。"""
-        plan = {"itinerary": [{"item_id": key, "day": 1} for key in ("A", "B", "C")]}
-        payload = {"operations": [{"action": "review_place", "payload": {"item_id": "A", "poi_id": "poi"}}]}
-
-        def trial(original, action, args):
-            """按锚点构造可比较的试算结果。"""
-            key = args["operations"][0]["payload"]["item_id"]
-            minutes = {"A": 20, "B": 10, "C": 2}[key]
-            return {"plan": {"routes": [{"duration_minutes": minutes}]}, "accepted": key != "C"}
-
-        with patch("agent.tools.implementations.review.preview_review_action", side_effect=trial), patch(
-            "agent.tools.implementations.review.review_acceptance", side_effect=lambda original, result: result
-        ):
-            _, selected = _best_place_insertion(plan, payload, "poi")
-        self.assertEqual(selected["operations"][0]["payload"]["item_id"], "B")

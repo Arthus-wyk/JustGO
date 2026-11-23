@@ -5,15 +5,16 @@ import json
 import os
 import socket
 import subprocess
+import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic, sleep
-from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import uvicorn
+import httpx
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -26,8 +27,6 @@ PLACES = {
         [("西湖", "风景名胜"), ("灵隐寺", "风景名胜"), ("湖畔酒店", "住宿服务")]
     )
 }
-
-
 def guide_result(text: str) -> dict:
     places = [{"id": point["place_id"], "name": name,
                "category": "hotel" if name == "湖畔酒店" else "attraction"}
@@ -44,44 +43,44 @@ def map_route(*args, travel_mode: str, **kwargs) -> dict:
     return {"success": True, "duration": duration, "distance_meters": 800, "fare": 12}
 
 
-async def review_model(**request):
-    """Script the model only. The delegates, MCP transport, and save are real."""
-    messages = request["messages"]
-    stage = request["stage"]
-    operations = [{"action": "update_budget", "payload": {"budget": 4900}}]
-    replies = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
-    content, calls = "", []
-    if stage == "review_parent":
-        if replies:
-            assert replies[-1]["status"] == "success", replies[-1]
-            assert replies[-1]["data"]["proposal_kind"] == "changes", replies[-1]
-            content = json.dumps({"kind": "changes", "message": "预算调整为 4900 元。",
-                                  "question": None, "options": [], "candidate_groups": []})
-        else:
-            calls = [{"id": "budget-edit", "function": {"name": "delegate_task", "arguments": {
-                "task_id": "budget", "role": "build_edits", "task": "将总预算改为 4900 元",
-                "extra_data": {"facts": "", "artifact_refs": []},
-            }}}]
-    elif stage == "build_edits":
-        if replies:
-            assert replies[-1]["status"] == "success" and replies[-1]["data"]["accepted"], replies[-1]
-            content = json.dumps({"status": "completed", "reason": "", "data": {
-                "message": "", "remaining": [], "kind": "changes", "operations": operations,
-            }})
-        else:
-            snapshot = json.loads(messages[1]["content"])["extra_data"]["snapshot"]
-            calls = [{"id": "budget-preview", "function": {"name": "preview_review_changes", "arguments": {
-                "plan_version": snapshot["plan_version"], "operations": operations,
-            }}}]
-    else:
-        assert stage == "review_public_reply", stage
-        return None, messages, None
-    return SimpleNamespace(message=SimpleNamespace(content=content, tool_calls=calls)), messages, None
+def review_model_client():
+    from service.utils.model_client import OpenAICompatibleClient
 
+    def respond(request):
+        messages = json.loads(request.content)["messages"]
+        if "意图改写与任务拆解器" in messages[0]["content"]:
+            text = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+            rewrite = {"rewritten_prompt": text, "tasks": [
+                {"type": "edit" if "改" in text else "read", "goal": text, "day": 1}]}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(rewrite)}, "finish_reason": "stop"}]})
+        context = next(json.loads(message["content"]) for message in messages
+                       if message["role"] == "system" and message["content"].startswith('{"plan_version"'))
+        item = next(anchor for anchor in context["anchors"] if anchor["title"] == "西湖")
+        user_text = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+        tool_result = next((message for message in reversed(messages) if message["role"] == "tool"), None)
+        if tool_result:
+            if "改" in user_text:
+                delivery = {"kind": "review", "tasks": [{"kind": "edit", "label": "编辑行程", "status": "done"}]}
+            else:
+                delivery = {"kind": "facts", "refs": [item["item_id"]]}
+            message = {"content": json.dumps(delivery)}
+            finish = "stop"
+        else:
+            name = "read_review_place_detail"
+            arguments = {"plan_version": context["plan_version"], "item_id": item["item_id"], "day": item["day"]}
+            if "改" in user_text:
+                name = "apply_review_changes"
+                operation = ({"action": "update_budget", "budget": 4900} if "预算" in user_text else
+                             {"action": "update_activity", "item_id": item["item_id"], "duration_minutes": 120,
+                              "estimated_cost": 88})
+                arguments = {"plan_version": context["plan_version"], "operations": [operation]}
+            message = {"tool_calls": [{"id": name, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(arguments),
+            }}]}
+            finish = "tool_calls"
+        return httpx.Response(200, json={"choices": [{"message": message, "finish_reason": finish}]})
 
-async def rewrite_review(**request):
-    text = request["text"]
-    return {"original_text": text, "rewritten_text": text, "references": [], "unresolved_references": []}
+    return OpenAICompatibleClient("https://review.example", "fixture", transport=httpx.MockTransport(respond))
 
 
 async def check_public_stdio() -> None:
@@ -142,24 +141,34 @@ def main() -> None:
     try:
         travel_db.ensure_schema()
         asyncio.run(check_public_stdio())
+        r4 = unittest.defaultTestLoader.loadTestsFromName("tests.test_review_assistant_storage.ReviewUndoMySQLTest")
+        if not unittest.TextTestRunner(verbosity=2).run(r4).wasSuccessful():
+            raise RuntimeError("R4 isolated MySQL checks failed")
         fixtures = {
             "service.travel.planning.analyze_guide": guide_result,
             "agent.planning.implementations.itinerary_nodes.generate_itinerary_proposal": mock_itinerary_proposal,
             "service.travel.place_matching.amap_search_places": map_search,
             "agent.planning.implementations.routes.amap_compute_route": map_route,
             "service.api.server.place_photo_url": lambda *args: None,
+            "service.api.server.create_model_client": review_model_client,
             "service.api.server.generate_roadbook":
                 lambda snapshot, model: {str(day): "、".join(stops) for day, stops in snapshot["days"].items()},
-            "service.travel.review_interaction.create_model_client": object,
-            "agent.chat.review.workflow.rewrite_request": rewrite_review,
-            "infrastructure.llm.request_model_with_retry": review_model,
-            "service.travel.review_public_reply.request_model_with_retry": review_model,
         }
         with ExitStack() as stack:
             for target, replacement in fixtures.items():
                 stack.enter_context(patch(target, replacement))
             stack.enter_context(patch("service.config.AMAP_API_KEY", "fixture"))
-            browser_flow(server.create_app(ROOT / "mcp_server.py"))
+            from service.travel.generation_worker import run_worker
+            stop_worker = Event()
+            worker = Thread(target=run_worker, args=(stop_worker,), daemon=True)
+            worker.start()
+            try:
+                browser_flow(server.create_app(ROOT / "mcp_server.py", review_enabled=True))
+            finally:
+                stop_worker.set()
+                worker.join(timeout=15)
+                if worker.is_alive():
+                    raise RuntimeError("E2E generation worker did not shut down")
         print("PASS travel planning browser flow")
     finally:
         with travel_db.connect(database=None) as conn:

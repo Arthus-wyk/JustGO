@@ -9,7 +9,6 @@ from ollama import ChatResponse
 
 from infrastructure.llm import RetryConfig, request_model_with_retry
 from service.utils.model_client import OpenAICompatibleClient, OllamaClient, StructuredOutputError
-from agent.chat.runtime.memory import MEMORY_SCHEMA, extract_and_store
 
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["rewritten_text"],
           "properties": {"rewritten_text": {"type": "string"}}}
@@ -71,16 +70,3 @@ class StructuredContractsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(output[0].message.content), {"rewritten_text": "park"})
         finally:
             await client._client.aclose()
-
-    async def test_memory_rejects_invalid_data_before_writing(self):
-        context = SimpleNamespace(client=None, model="offline", telemetry=None)
-        invalid = json.dumps({"long_term_preferences": {}, "mid_term_memories": [{"type": "fact"}]})
-        with patch("agent.chat.runtime.memory.llm.request_model_with_retry", new=AsyncMock(return_value=(
-            SimpleNamespace(message=SimpleNamespace(content=invalid)), [], None))), patch(
-            "agent.chat.runtime.memory.memory_store.update_preference_profile") as update, patch(
-            "agent.chat.runtime.memory.memory_store.append_mid_term") as append:
-            result = await extract_and_store(context, "hi", "hello", None)
-        self.assertFalse(result["success"])
-        update.assert_not_called()
-        append.assert_not_called()
-

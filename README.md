@@ -23,6 +23,36 @@
 5. **审核与调整**：按天查看地图和时间线，调整地点顺序、停留时间、接驳站点及交通方式，查看预算和行程风险。用户主动移入暂存区的地点不会被重新生成自动排回。
 6. **确认并使用**：确认后生成行程单；购买记录和实际支出可继续记录。路线、时长和费用仍应在出行前核对。
 
+## 系统架构
+
+```mermaid
+flowchart TB
+    User[旅行者] --> Web[React / Vite 网页]
+    Web -->|HTTP / WebSocket| API[FastAPI]
+    Client[MCP 客户端] -->|stdio| MCP[MCP 服务与工具目录]
+    API -->|同步规划| Graph[LangGraph 规划编排]
+    API -->|创建和查询任务| Jobs[生成任务存储]
+    Worker[独立生成 Worker] -->|领取任务与续租| Jobs
+    Worker --> Graph
+    API --> Review[审核助手工作流]
+    API --> Travel[旅行领域服务]
+    Graph --> Travel
+    Review --> Travel
+    MCP --> Tools[工具执行与权限校验]
+    Tools --> Travel
+    Graph --> LLM[模型服务]
+    Review --> LLM
+    Travel --> Map[高德地图]
+    Travel --> OCR[本地 RapidOCR]
+    Travel --> Solver[OR-Tools 排程优化]
+    Travel --> Storage[存储与仓储]
+    Jobs --> Storage
+    Storage --> MySQL[(MySQL)]
+    Review --> SQLite[(SQLite 审核检查点)]
+```
+
+网页经 API 访问规划与审核能力；MCP 客户端通过独立的 stdio 入口使用工具。攻略生成由 API 写入任务，Worker 领取任务后执行规划图；领域服务负责路线、排程等规则，外部模型和地图结果需要校验。图中展示主要依赖，省略日志等横切能力。
+
 ## 技术深度
 
 ### 规划编排：把生成过程拆成可检查的步骤
@@ -126,6 +156,15 @@ uv run python api_server.py
 ```
 
 ```powershell
+# 另一个终端：攻略生成 Worker（使用与 API 相同的 TRAVEL_DB_* 环境变量）
+uv run python -m service.travel.generation_worker
+```
+
+至少运行一个 Worker 才能处理攻略生成；需要故障接手时，在不同进程或机器运行至少两个 Worker，连接同一 MySQL。Worker 失联后约 30 秒可由其他 Worker 从最近阶段继续；正在执行的模型或地图请求可能重新调用并产生费用。MySQL 或外部服务不可用时任务不能保证立即继续。部署前请保护数据库中的攻略输入和图片；任务终止后会删除 Worker 输入记录。
+
+升级时先停止所有旧版 API 进程并等待其后台生成任务退出，再启动新版 API 和 Worker；不要混用旧版进程和新版 Worker。旧版未完成任务会标记失败，需要重新提交。
+
+```powershell
 # 另一个终端：网页
 cd frontend
 npm ci
@@ -194,7 +233,11 @@ docs/                   契约、设计、验证报告和项目问题笔记
 主要入口包括 `GET /api/health`、`GET /api/models`、计划列表与详情、`POST /api/plans/{plan_id}/generation`、生成状态查询和 WebSocket 进度、规划操作、审核助手、行程单及本机运行日志。具体请求结构和约束以 [API 实现](service/api/server.py) 为准。
 
 ```powershell
-# 后端单元及回归测试
+# 安装开发依赖并运行后端测试（pytest 也能运行现有 unittest 用例）
+uv sync --group dev
+uv run python -m pytest
+
+# 原有 unittest 入口仍可使用
 uv run python -m unittest discover -s tests -v
 
 # 前端逻辑测试与生产构建
@@ -202,5 +245,24 @@ cd frontend
 node --test tests/*.test.js src/*.test.js
 npm run build
 ```
+
+后端用例位于 `tests/test_*.py`，pytest 只自动收集 `tests/`。常用选择方式：
+
+```powershell
+uv run python -m pytest tests/test_itinerary_schedule.py -v  # 单个模块
+uv run python -m pytest -k "budget or schedule"              # 按名称筛选
+uv run python -m pytest --continue-on-collection-errors      # 收集出错时继续执行其他用例
+```
+
+| 测试范围 | 代表文件 | 验证内容 |
+| --- | --- | --- |
+| 旅行规则 | `test_itinerary_schedule.py`、`test_budget_reporting.py` | 排程边界与已知、未知费用 |
+| 规划与任务 | `test_guided_graph.py`、`test_guide_generation.py`、`test_planning_failover.py` | 编排、检查点和 Worker 接手 |
+| 审核与接口 | `test_review_interaction.py`、`test_guided_api.py` | 审核交互和 HTTP 契约 |
+| 外部边界 | `test_amap.py`、`test_model_client.py`、`test_mcp_contract.py` | 地图、模型与工具契约及失败处理 |
+
+多数后端用例使用替身；部分 MySQL 用例仅在指定隔离数据库环境变量时启用，默认跳过。不要将这些变量指向生产库。`tests/travel_e2e.py` 等浏览器脚本不是 pytest 自动收集的用例，需要按照验证说明单独运行。
+
+当前工作区全量测试尚未通过：`test_review_agent_workflow.py` 和 `test_review_search.py` 引用已移除的审核助手接口，pytest 默认会在收集时报错。其他历史失败及验证进展见 [项目问题与解决笔记](docs/项目问题与解决笔记.md)；不要把局部测试通过当作全量通过。
 
 浏览器端到端场景见 [frontend/tests](frontend/tests/) 和 [旅行规划验证说明](.agents/skills/verify-travel-planner/SKILL.md)。单元测试和替身不能代替 MySQL、模型供应商及高德的真实服务联调；真实服务测试的范围和限制见 [测试报告](docs/台湾行程真实API测试报告-2026-11-20.md)。

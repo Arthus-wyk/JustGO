@@ -168,29 +168,6 @@ class RuntimeLogSafetyTests(unittest.TestCase):
             self.assertEqual(len([e for e in events if e.get('status') == 'cancelled']), 1)
 
 
-class ChatRuntimeLogTests(unittest.IsolatedAsyncioTestCase):
-    async def test_connection_failure_is_logged_before_agent_starts(self):
-        from contextlib import asynccontextmanager
-        from service import chat
-        from service.runtime_logs import list_runs, read_run
-        @asynccontextmanager
-        async def broken_connection(_):
-            raise OSError('MCP unavailable')
-            yield
-        with tempfile.TemporaryDirectory() as folder, patch.object(log_paths, 'PROJECTS_DIR', Path(folder)), \
-             patch.object(chat, 'get_conversation', return_value=({'conversation_id': 'broken-chat'}, None)), \
-             patch.object(chat, 'list_messages', return_value=([], None)), \
-             patch.object(chat, 'save_turn_message'), patch.object(chat, 'connect_tools', broken_connection), \
-             patch.object(chat, 'rewrite_request', return_value={'original_text': 'hello', 'rewritten_text': 'hello', 'references': [], 'unresolved_references': []}):
-            with self.assertRaisesRegex(OSError, 'MCP unavailable'):
-                await chat.handle_chat(server_file=Path('mcp_server.py'), model='test', conversation_id='broken-chat', user_message='hello')
-            runs = list_runs(Path.cwd(), conversation_id='broken-chat')['runs']
-            self.assertEqual(len(runs), 1)
-            self.assertEqual(runs[0]['status'], 'failed')
-            events = read_run(Path.cwd(), runs[0]['runId'])['events']
-            self.assertEqual(events[0]['type'], 'run_start')
-            self.assertIn('MCP unavailable', events[-1]['traceback'])
-
 class MergedTimelineTests(unittest.TestCase):
     def test_model_pair_is_one_entry_and_search_checks_both_halves(self):
         from service.runtime_logs import event_entries

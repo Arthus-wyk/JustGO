@@ -27,6 +27,10 @@ class PlanConflict(ValueError):
     pass
 
 
+class LeaseLost(RuntimeError):
+    """The worker no longer owns this generation job."""
+
+
 @lru_cache(maxsize=1)
 def ensure_jobs():
     ensure_schema()
@@ -40,6 +44,13 @@ def ensure_jobs():
             plan_id VARCHAR(191) PRIMARY KEY, input_hash CHAR(64) NOT NULL,
             state_json LONGTEXT NOT NULL, updated_at DATETIME NOT NULL
         ) CHARACTER SET utf8mb4""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS planning_job_leases (
+            plan_id VARCHAR(191) PRIMARY KEY, job_id CHAR(32) NOT NULL,
+            plan_json LONGTEXT NOT NULL, payload_json LONGTEXT NOT NULL,
+            retry_requested BOOLEAN NOT NULL, worker_id CHAR(32) NULL,
+            lease_version BIGINT NOT NULL DEFAULT 0, lease_expires_at DATETIME NULL,
+            INDEX idx_lease_expiry (lease_expires_at)
+        ) CHARACTER SET utf8mb4""")
 
 
 def read_checkpoint(plan_id, input_hash):
@@ -50,8 +61,20 @@ def read_checkpoint(plan_id, input_hash):
         return json.loads(row["state_json"]) if row else None
 
 
-def save_checkpoint(plan_id, input_hash, state):
-    with connect() as conn, conn.cursor() as cur:
+def _assert_lease(cur, plan_id, job_id, lease):
+    cur.execute("""SELECT l.lease_version FROM planning_jobs j JOIN planning_job_leases l
+        ON l.plan_id=j.plan_id AND l.job_id=j.job_id WHERE j.plan_id=%s AND j.job_id=%s
+        AND j.status='running' AND l.worker_id=%s AND l.lease_version=%s
+        AND l.lease_expires_at>UTC_TIMESTAMP() FOR UPDATE""",
+        (plan_id, job_id, lease['worker_id'], lease['lease_version']))
+    if cur.fetchone() is None:
+        raise LeaseLost('生成任务租约已失效')
+
+
+def save_checkpoint(plan_id, input_hash, state, *, job_id=None, lease=None):
+    with transaction() as conn, conn.cursor() as cur:
+        if lease is not None:
+            _assert_lease(cur, plan_id, job_id, lease)
         cur.execute("""INSERT INTO planning_job_checkpoints VALUES (%s,%s,%s,UTC_TIMESTAMP())
             ON DUPLICATE KEY UPDATE input_hash=VALUES(input_hash),state_json=VALUES(state_json),updated_at=UTC_TIMESTAMP()""",
             (plan_id, input_hash, json.dumps(state, ensure_ascii=False, default=str)))
@@ -60,7 +83,8 @@ def save_checkpoint(plan_id, input_hash, state):
 def recover_jobs():
     ensure_jobs()
     with connect() as conn, conn.cursor() as cur:
-        cur.execute("UPDATE planning_jobs SET status='failed', error=%s WHERE status IN ('queued','running')",
+        cur.execute("""UPDATE planning_jobs j LEFT JOIN planning_job_leases l ON l.plan_id=j.plan_id AND l.job_id=j.job_id
+                    SET j.status='failed', j.error=%s WHERE j.status IN ('queued','running') AND l.job_id IS NULL""",
                     ("服务重启中断了生成，请重新生成；原行程已保留。",))
 
 
@@ -97,16 +121,27 @@ def create_job(plan_id, payload, *, retry=False):
         cur.execute("""INSERT INTO planning_jobs VALUES (%s,%s,%s,'queued','queued','',UTC_TIMESTAMP())
             ON DUPLICATE KEY UPDATE job_id=VALUES(job_id), input_hash=VALUES(input_hash),
             status='queued',stage='queued',error='',updated_at=UTC_TIMESTAMP()""", (plan_id, job_id, digest))
+        cur.execute("""INSERT INTO planning_job_leases
+            (plan_id,job_id,plan_json,payload_json,retry_requested,worker_id,lease_version,lease_expires_at)
+            VALUES (%s,%s,%s,%s,%s,NULL,0,NULL) ON DUPLICATE KEY UPDATE
+            job_id=VALUES(job_id),plan_json=VALUES(plan_json),payload_json=VALUES(payload_json),
+            retry_requested=VALUES(retry_requested),worker_id=NULL,lease_version=0,lease_expires_at=NULL""",
+            (plan_id, job_id, json.dumps(plan, ensure_ascii=False, default=str),
+             json.dumps(payload, ensure_ascii=False), retry))
         return job_id, plan
 
 
-def update_job(plan_id, job_id, status, stage, error=""):
-    with connect() as conn, conn.cursor() as cur:
+def update_job(plan_id, job_id, status, stage, error="", *, lease=None):
+    with transaction() as conn, conn.cursor() as cur:
+        if lease is not None:
+            _assert_lease(cur, plan_id, job_id, lease)
         cur.execute("UPDATE planning_jobs SET status=%s,stage=%s,error=%s,updated_at=UTC_TIMESTAMP() WHERE plan_id=%s AND job_id=%s",
                     (status, stage, error, plan_id, job_id))
+        if lease is not None and status in {'failed', 'needs_input'}:
+            cur.execute("DELETE FROM planning_job_leases WHERE plan_id=%s AND job_id=%s", (plan_id, job_id))
 
 
-def commit_result(plan_id, job_id, original, result, *, needs_input=None):
+def commit_result(plan_id, job_id, original, result, *, needs_input=None, lease=None):
     with transaction() as conn, conn.cursor() as cur:
         cur.execute("SELECT * FROM travel_plans WHERE plan_id=%s FOR UPDATE", (plan_id,))
         row = cur.fetchone()
@@ -116,6 +151,8 @@ def commit_result(plan_id, job_id, original, result, *, needs_input=None):
         job = cur.fetchone()
         if not job or job["job_id"] != job_id or job["status"] != "running":
             raise ValueError("生成任务已失效")
+        if lease is not None:
+            _assert_lease(cur, plan_id, job_id, lease)
         cur.execute("""UPDATE travel_plans SET itinerary=%s,routes=%s,planning=%s,budget_items=%s,
             updated_at=UTC_TIMESTAMP() WHERE plan_id=%s""",
             tuple(json.dumps(compact_routes(result.get(k) or []) if k == "routes" else
@@ -124,6 +161,38 @@ def commit_result(plan_id, job_id, original, result, *, needs_input=None):
         cur.execute("UPDATE planning_jobs SET status=%s,stage=%s,error=%s,updated_at=UTC_TIMESTAMP() WHERE plan_id=%s AND job_id=%s",
                     ('needs_input' if needs_input else 'completed', 'prepare_draft' if needs_input else 'completed', needs_input or '', plan_id, job_id))
         cur.execute("DELETE FROM planning_job_checkpoints WHERE plan_id=%s", (plan_id,))
+        if lease is not None:
+            cur.execute("DELETE FROM planning_job_leases WHERE plan_id=%s AND job_id=%s", (plan_id, job_id))
+
+
+def claim_job(worker_id, lease_seconds=30):
+    ensure_jobs()
+    with transaction() as conn, conn.cursor() as cur:
+        cur.execute("""SELECT j.plan_id,j.job_id,l.plan_json,l.payload_json,l.retry_requested,l.lease_version
+            FROM planning_jobs j JOIN planning_job_leases l ON l.plan_id=j.plan_id AND l.job_id=j.job_id
+            WHERE j.status='queued' OR (j.status='running' AND l.lease_expires_at<=UTC_TIMESTAMP())
+            ORDER BY j.updated_at LIMIT 1 FOR UPDATE""")
+        row = cur.fetchone()
+        if row is None:
+            return None
+        version = row['lease_version'] + 1
+        cur.execute("""UPDATE planning_job_leases SET worker_id=%s,lease_version=%s,
+            lease_expires_at=DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND) WHERE plan_id=%s AND job_id=%s""",
+            (worker_id, version, lease_seconds, row['plan_id'], row['job_id']))
+        cur.execute("UPDATE planning_jobs SET status='running',updated_at=UTC_TIMESTAMP() WHERE plan_id=%s AND job_id=%s",
+                    (row['plan_id'], row['job_id']))
+        return {'plan_id': row['plan_id'], 'job_id': row['job_id'], 'worker_id': worker_id,
+                'lease_version': version, 'plan': json.loads(row['plan_json']),
+                'payload': json.loads(row['payload_json']), 'retry': bool(row['retry_requested'])}
+
+
+def renew_lease(lease, lease_seconds=30):
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("""UPDATE planning_job_leases SET lease_expires_at=DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND)
+            WHERE plan_id=%s AND job_id=%s AND worker_id=%s AND lease_version=%s
+            AND lease_expires_at>UTC_TIMESTAMP()""", (lease_seconds, lease['plan_id'], lease['job_id'],
+            lease['worker_id'], lease['lease_version']))
+        return cur.rowcount == 1
 
 
 def write_review_changes(cursor, plan_id: str, result: dict, *, budget_only: bool = False) -> None:

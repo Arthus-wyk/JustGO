@@ -58,7 +58,7 @@ class GenerationTests(TestCase):
         read.assert_called_once_with("plan", planning_jobs.fingerprint({"plan": {}, "payload": payload}))
         self.assertEqual(run.call_args.kwargs["resume"], {**checkpoint, "payload": payload, "format_attempts": 0})
 
-    def test_retry_api_passes_resume_intent_to_background_job(self):
+    def test_retry_api_enqueues_resume_intent(self):
         from pathlib import Path
         from fastapi.testclient import TestClient
         from service.api import server
@@ -66,12 +66,10 @@ class GenerationTests(TestCase):
         plan = {"plan_id": "plan"}
         payload = {"text": "西湖"}
         with patch.object(planning_jobs, "create_job", return_value=("job", plan)) as create, \
-             patch.object(server, "execute_job") as execute, \
              TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
             response = client.post("/api/plans/plan/generation?retry=true", json=payload)
         self.assertEqual(response.status_code, 200)
         create.assert_called_once_with("plan", payload, retry=True)
-        execute.assert_called_once_with("plan", "job", plan, payload, retry=True)
 
     def test_checkpoint_next_stage_keeps_retry_and_audit_loop(self):
         self.assertEqual(next_stage("activity_agent", {}), "search_places")
@@ -295,7 +293,7 @@ class GenerationTests(TestCase):
         cur = conn.cursor.return_value.__enter__.return_value
         with patch.object(planning_jobs, "ensure_jobs"), patch.object(planning_jobs, "connect", return_value=conn):
             planning_jobs.recover_jobs()
-        self.assertIn("status IN ('queued','running')", cur.execute.call_args.args[0])
+        self.assertIn("l.job_id IS NULL", cur.execute.call_args.args[0])
 
     def test_commit_updates_plan_and_job_in_same_transaction(self):
         original = base_plan(); conn = MagicMock(); conn.__enter__.return_value = conn
@@ -316,11 +314,10 @@ class GenerationTests(TestCase):
                     socket.close()
 
     def test_generation_api_deduplicated_job_is_not_executed_again(self):
-        with patch.object(server.planning_jobs, "create_job", return_value=("job", None)), patch.object(server, "execute_job") as execute, patch.object(server.planning_jobs, "read_job", return_value={"job_id": "job", "status": "running"}):
+        with patch.object(server.planning_jobs, "create_job", return_value=("job", None)), patch.object(server.planning_jobs, "read_job", return_value={"job_id": "job", "status": "running"}):
             with TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
                 self.assertEqual(client.post("/api/plans/p/generation", json={"text": "西湖"}).json()["job_id"], "job")
                 self.assertEqual(client.get("/api/plans/p/generation").json()["job"]["status"], "running")
-        execute.assert_not_called()
 
 
 class DegradationTests(TestCase):

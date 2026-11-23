@@ -53,7 +53,6 @@ class ArchitectureTests(unittest.TestCase):
 
     def test_grouped_agent_modules_and_shared_tool_boundaries(self):
         for name in (
-            "agent/chat/planner.py", "agent/chat/runtime/agent_loop.py",
             "agent/planning/planner.py", "agent/planning/runtime/agent_loop.py",
             "agent/tools/registry.py", "agent/tools/dispatcher.py", "agent/tools/retry.py",
             "agent/tools/schemas/inputs.py", "agent/tools/schemas/outputs.py",
