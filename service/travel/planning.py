@@ -32,6 +32,13 @@ def _positive_money(value: Any, field: str) -> float:
     return amount
 
 
+def validate_budget(value: Any) -> float:
+    amount = _positive_money(value, "总预算")
+    if abs(amount * 100 - round(amount * 100)) > 1e-7:
+        raise ValueError("总预算最多保留两位小数")
+    return amount
+
+
 def create_draft(form: dict[str, Any], plan_id: str) -> dict[str, Any]:
     for field in ("destination", "departure_city", "start_date"):
         if not isinstance(form.get(field), str) or not form[field].strip():
@@ -601,9 +608,16 @@ def edit_review_place(plan: dict, payload: dict) -> dict:
     tips = payload.get("visit_tips", "")
     if not isinstance(tips, str) or len(tips) > 500:
         raise ValueError("注意事项最多 500 字")
-    duration = payload.get("duration_minutes") if category == "attraction" else 60 if category == "food" else 0
-    if type(duration) is not int or (category == "attraction" and not 30 <= duration <= 600):
-        raise ValueError("景点停留时间应为 30–600 分钟")
+    duration = payload.get("duration_minutes", {"food": 60, "hotel": 0}.get(category))
+    if type(duration) is not int or (category != "hotel" and not 30 <= duration <= 600):
+        raise ValueError("地点停留时间应为 30–600 分钟")
+    if category == "hotel" and duration != 0:
+        raise ValueError("住宿卡片不能设置停留时长")
+    start_time = payload.get("time_of_day")
+    if start_time is not None:
+        if category == "hotel":
+            raise ValueError("请通过出发时间设置调整住宿锚点")
+        _validate_clock(start_time)
     place = lookup_review_place(payload.get("poi_id"))
     location = place["address"] or place["name"]
     details = {"place": place, "location": location, "visit_tips": tips.strip()}
@@ -628,9 +642,11 @@ def edit_review_place(plan: dict, payload: dict) -> dict:
             item.pop("lodging_pending", None)
         anchor["lodging_selected_here"] = True
     else:
-        items.insert(index + 1, _item(anchor["day"], activity_id, _start_minutes(anchor),
-                     place["name"], location, category, duration, reference_id=activity_id,
-                     place=place, visit_tips=tips.strip()))
+        added = _item(anchor["day"], activity_id, _start_minutes(anchor), place["name"], location, category,
+                      duration, reference_id=activity_id, place=place, visit_tips=tips.strip())
+        if start_time is not None:
+            added["requested_time"] = start_time
+        items.insert(index + 1, added)
         targets = []
     changed_ids = {item["item_id"] for item in targets}
     updated["routes"] = [route for route in updated["routes"]
@@ -878,12 +894,11 @@ def move_activity(plan: dict[str, Any], item_id: str, target_day: int | None,
     return _reflow_review(updated)
 
 
-def update_activity_details(plan: dict[str, Any], activity_id: str, details: dict[str, Any]) -> dict[str, Any]:
+def _edit_activity_fields(plan: dict[str, Any], activity_id: str, details: dict[str, Any]) -> dict:
     if (plan.get("planning") or {}).get("stage") != "review":
         raise ValueError("Activity details can only be edited during itinerary review")
-    updated = deepcopy(plan)
-    activity = next((x for x in updated["planning"]["activities"] if x["id"] == activity_id), None)
-    item = next((x for x in updated["itinerary"] if x.get("reference_id") == activity_id and x["category"] in MOVABLE_CATEGORIES), None)
+    activity = next((x for x in plan["planning"]["activities"] if x["id"] == activity_id), None)
+    item = next((x for x in plan["itinerary"] if x.get("reference_id") == activity_id and x["category"] in MOVABLE_CATEGORIES), None)
     if activity is None or item is None:
         raise ValueError("Activity is not in the itinerary")
     duration = details.get("duration_minutes")
@@ -899,6 +914,37 @@ def update_activity_details(plan: dict[str, Any], activity_id: str, details: dic
     for record in (activity, item):
         record.update(duration_minutes=duration, ticket_required=ticket,
                       visit_tips=tips.strip(), estimated_cost=cost)
+    return item
+
+
+def update_legacy_activity_details(plan: dict, edits: list[tuple[str, dict]]) -> dict:
+    """Apply all details before moving any stop, so abandoned intermediate values do not reflow a day."""
+    updated = deepcopy(plan)
+    for activity_id, details in edits:
+        _edit_activity_fields(updated, activity_id, details)
+    routes = {(route["origin_item_id"], route["destination_item_id"]): route for route in plan.get("routes", [])}
+    stops = updated["itinerary"]
+    for original, previous, stop in zip(plan["itinerary"], stops, stops[1:]):
+        if previous["day"] != stop["day"]:
+            continue
+        if ((previous.get("duration_minutes") or 0) <= (original.get("duration_minutes") or 0)
+                and previous.get("time_of_day") == original.get("time_of_day")
+                and previous.get("day_offset", 0) == original.get("day_offset", 0)):
+            continue
+        leg = routes.get((previous["item_id"], stop["item_id"]), {})
+        travel = leg.get("duration_minutes")
+        earliest = _start_minutes(previous) + (previous.get("duration_minutes") or 0) + (travel if travel is not None else 30)
+        if earliest <= _start_minutes(stop):
+            continue
+        if stop.get("requested_time") or stop.get("anchor_role") or stop["category"] not in MOVABLE_CATEGORIES:
+            raise ValueError("延长停留后无法保留当天固定的交通或返店时间。请缩短停留时间后再保存。")
+        _set_start(stop, earliest)
+    return updated
+
+
+def update_activity_details(plan: dict[str, Any], activity_id: str, details: dict[str, Any]) -> dict[str, Any]:
+    updated = deepcopy(plan)
+    item = _edit_activity_fields(updated, activity_id, details)
     optimized = updated["planning"].get("optimized_timetable")
     if "time_of_day" in details:
         value = details["time_of_day"]

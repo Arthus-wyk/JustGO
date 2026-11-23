@@ -1,308 +1,460 @@
-"""独立运行一轮路线审核，由应用统一提交一次。"""
+"""
+行程审核多轮对话协调工作流中枢 (Review Workflow - 无试算直接执行版)
+"""
 
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from collections import OrderedDict
+from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, field
-from typing import Any, Callable
+from pathlib import Path
+from time import time
 
-from jsonschema import ValidationError, validate
+from agent.chat.review.contracts import CancelReviewRun, Delivery, ParentDelivery, ReviewMessage
+from agent.chat.review.questions import ReviewPaused, answer_text, question_block, clarification
+from agent.chat.review.checkpoints import SQLiteReviewCheckpoints, WAIT_SECONDS, snapshot, restore, restore_runtime
+from agent.chat.review.output import public_blocks
+from pydantic import ValidationError
+from agent.chat.review.delivery import task_delivery
+from agent.chat.review.evidence import EvidenceLedger, ReviewScope
+from agent.chat.review.guards import delivery_blocks
+from agent.chat.review.history import SQLiteConversationHistory
+from agent.chat.review.rewrite import RewrittenPlan, rewrite_user_intent
+from agent.chat.review.runtime import ReviewRun, ReviewRuntime
+from agent.chat.review.catalog import review_tool_session
+from agent.chat.review.loop import run_agent
+from agent.chat.review.model_adapter import ModelAdapter, ReviewModelError
+from agent.chat.review.prompts import PARENT_PROMPT
+from agent.chat.review.tracing import finish_review_trace, review_trace
+from service.storage.planning_jobs import fingerprint
+from service.utils.request_log import write_event
 
-from agent.tools.dispatcher import ToolExecutor, validate_arguments
-from agent.tools.mcp import private_tool_session
-from pydantic import ValidationError as ModelValidationError
-from agent.chat.runtime.rewrite import rewrite_request
-from agent.chat.review.children import create_review_handlers
-from agent.tools.retry import REVIEW_MODEL_STEPS, REVIEW_TOOL_LIMIT
-from agent.chat.runtime.execution import REVIEW_STEP_TIMEOUT, ReviewExecution, ReviewStepTimeout
-from agent.chat.review.parent import Clarification, ReviewDelegations, run_parent
-from agent.chat.schemas.tasks import TaskContext, TaskHandler
-from agent.tools.context import ToolContext
-from agent.tools.schemas.errors import ErrorCode
-from agent.tools.schemas.outputs import legacy_result
-from agent.tools.implementations.review import review_context_for_day, review_registry
+class ReviewWorkflow:
+    def __init__(
+        self,
+        adapter: Callable[[], ModelAdapter],
+        load_plan: Callable[[str], tuple[dict | None, dict | None]],
+        *,
+        history_store: SQLiteConversationHistory | None = None,
+    ) -> None:
+        self._adapter = adapter
+        self._load_plan = load_plan
+        # 每条对话与 Run 解耦，跨任务/进程重启继续使用已完成轮次的上下文。
+        # 部署时将 REVIEW_HISTORY_DB_PATH 设置为持久化受保护的存储位置。
+        self._history = history_store or SQLiteConversationHistory(
+            Path(os.environ.get("REVIEW_HISTORY_DB_PATH", "data/review_conversations.sqlite3"))
+        )
+        self._checkpoints = SQLiteReviewCheckpoints(self._history.path)
+        self._runs: OrderedDict[tuple[str, str, str], ReviewRun] = OrderedDict()
 
+    async def message(self, actor: str, plan_id: str, payload: dict | ReviewMessage) -> dict:
+        request = ReviewMessage.model_validate(payload)
+        with review_trace(actor, plan_id, request.conversation_id, request.text) as trace:
+            result = await self._message(actor, plan_id, request)
+            finish_review_trace(trace, result)
+            return result
 
-@dataclass(frozen=True)
-class PendingClarification:
-    plan_id: str
-    plan_version: str
-    original_message: str
-    prompt: Clarification
-    answers: tuple[tuple[str, str], ...]
+    async def _message(self, actor: str, plan_id: str, payload: dict | ReviewMessage) -> dict:
+        request = ReviewMessage.model_validate(payload)
+        plan = await self._plan(plan_id)
+        version = fingerprint(plan)
+        key = actor, plan_id, request.conversation_id
+        run = self._runs.get(key)
+        digest = fingerprint(request.model_dump(mode="json"))
 
+        if run and request.message_id in run.replies:
+            previous_digest, reply = run.replies[request.message_id]
+            if previous_digest != digest:
+                raise ValueError("REVIEW_RUN_CONFLICT")
+            return reply
+        # 幂等回放必须优先于版本检查：重复提交原操作不能因已更新版本再次执行。
+        previous = await asyncio.to_thread(self._history.find_reply, key, request.message_id)
+        if previous is not None:
+            previous_digest, reply = previous
+            if previous_digest != digest:
+                raise ValueError("REVIEW_RUN_CONFLICT")
+            return reply
 
-@dataclass(frozen=True)
-class ClarificationReply:
-    option_index: int | None = None
-    custom_text: str | None = None
+        checkpoint = await asyncio.to_thread(self._checkpoints.get, key)
+        if checkpoint and checkpoint[1].get("request_id") == request.message_id:
+            if checkpoint[1].get("digest") != digest:
+                raise ValueError("REVIEW_RUN_CONFLICT")
+            if checkpoint[0] != "running":
+                return checkpoint[2]
+        if checkpoint and checkpoint[0] == "waiting_user" and checkpoint[2]["plan_version"] != version:
+            stale = self._stale_reply(checkpoint[2])
+            await asyncio.to_thread(self._checkpoints.invalidate, key, stale["run_id"], stale)
+            checkpoint = ("stale", checkpoint[1], stale)
+        if request.plan_version != version:
+            raise ValueError("STALE_PLAN_VERSION")
 
+        if run and run.running:
+            raise ValueError("REVIEW_RUN_CONFLICT")
 
-@dataclass(frozen=True)
-class ReviewRequest:
-    """用户原始请求及由交互服务验证的续跑输入。"""
-    message: str
-    pending: PendingClarification | None = None
-    reply: ClarificationReply | None = None
-    selection: dict | None = None
-    history: tuple[dict[str, str], ...] = ()
-    resume_context: dict | None = None
-
-
-@dataclass(frozen=True)
-class ReviewContext:
-    """服务器绑定的行程、工具权限、草稿与执行预算。"""
-    plan_id: str
-    plan_version: str
-    client: Any
-    model: str
-    tool_context: ToolContext = field(default_factory=ToolContext)
-    save_requested: bool = False
-    handlers: dict[str, TaskHandler] | None = None
-    max_steps: int = REVIEW_MODEL_STEPS
-    max_tools: int = REVIEW_TOOL_LIMIT
-    max_tasks: int = 12
-    concurrency: int = 3
-    timeout_seconds: float = REVIEW_STEP_TIMEOUT
-    draft: dict | None = None
-    on_progress: Callable[[str], None] | None = None
-
-
-@dataclass
-class ReviewTurnResult:
-    """供调用方展示或应用到页面草稿的单轮结果。"""
-    status: str
-    message: str
-    plan_version: str
-    operations: list = field(default_factory=list)
-    snapshot: dict | None = None
-    proposal_kind: str | None = None
-    clarification: PendingClarification | None = None
-    places: list = field(default_factory=list)
-    continuation: dict | None = None
-    progress: dict = field(default_factory=dict)
-    candidate_groups: list = field(default_factory=list)
-
-
-# ============合并澄清答复 ============
-def _clarification_answers(request: ReviewRequest, context: ReviewContext) -> tuple[tuple[str, str], ...]:
-    pending, reply = request.pending, request.reply
-    if pending is None and reply is None:
-        return ()
-    if pending is None or reply is None or (
-        pending.plan_id, pending.plan_version, pending.original_message
-    ) != (context.plan_id, context.plan_version, request.message):
-        raise ValueError("澄清答复与本轮请求或行程版本不匹配")
-    index, custom = reply.option_index, reply.custom_text
-    if type(index) is int and 0 <= index < len(pending.prompt.options) and custom is None:
-        answer = pending.prompt.options[index]
-    elif index is None and isinstance(custom, str) and custom.strip():
-        answer = custom.strip()
-    else:
-        raise ValueError("请选择一个有效选项，或填写自定义答复")
-    return (*pending.answers, (pending.prompt.question, answer))
-
-
-# ============运行审核单轮 ============
-async def run_review_turn(request: ReviewRequest, context: ReviewContext) -> ReviewTurnResult:
-    if (not request.message.strip() or not context.plan_id or not context.plan_version
-            or min(context.max_steps, context.max_tools, context.max_tasks,
-                   context.concurrency, context.timeout_seconds) <= 0):
-        raise ValueError("审核请求、行程版本或执行预算无效")
-    read_registry = (review_registry(context.plan_id, draft=context.draft)
-                     if context.draft is not None else review_registry(context.plan_id))
-    async with private_tool_session(read_registry, ToolContext(actor_id=context.tool_context.actor_id)) as bound:
-        return await _run_review_turn(request, context, bound, read_registry)
-
-
-async def _run_review_turn(request: ReviewRequest, context: ReviewContext, read_registry, source_registry) -> ReviewTurnResult:
-    reader = ToolExecutor(read_registry)
-    read_context = ToolContext(actor_id=context.tool_context.actor_id)
-    execution = ReviewExecution(context.timeout_seconds, context.on_progress)
-
-    # ============读取数据 ============
-    async def read(name, args):
-        """为每次读工具单独计时，并报告实际调用的能力。"""
-        labels = {
-            "get_review_context": "读取行程",
-            "search_review_places": "查找地点",
-            "search_review_hotels": "查找住宿",
-            "compare_review_route": "比较交通路线",
-            "preview_review_changes": "试算调整后的行程",
-        }
-        label = labels.get(name, "调用审核工具")
-        query = args.get("query")
-        if name in {"search_review_places", "search_review_hotels"} and isinstance(query, str) and query.strip():
-            label = f"查找「{query.strip()[:80]}」"
-        if execution.on_progress:
-            execution.on_progress(f"正在{label}…")
-        return await reader.execute(name, args, read_context, allowed=read_registry.names,
-                                    timeout_seconds=execution.timeout_seconds)
-
-    # ============准备上下文 ============
-    async def prepare():
-        initial = await read("get_review_context", {})
-        if not initial.success:
-            return ReviewTurnResult("failed", initial.message, context.plan_version)
-        snapshot = initial.data
-        if snapshot["plan_version"] != context.plan_version:
-            return ReviewTurnResult("conflict", "行程已变化，请刷新后重试",
-                                    snapshot["plan_version"], snapshot=snapshot)
-        answers = _clarification_answers(request, context)
-        if request.resume_context is not None:
-            request_context = {
-                **request.resume_context,
-                "selection": request.selection,
-                # 同步刷新最新传入的对话历史，避免沿用旧轮次快照
-                "conversation_history": list(request.history) if request.history else request.resume_context.get(
-                    "conversation_history", []),
-            }
+        if request.answer:
+            if not checkpoint or checkpoint[0] != "waiting_user" or not request.resume_run_id:
+                raise ValueError("REVIEW_RUN_CONFLICT")
+            _, state, previous_reply = checkpoint
+            if state["run_id"] != request.resume_run_id or state["version"] != version:
+                raise ValueError("REVIEW_RUN_CONFLICT")
+            combined = answer_text(request.answer, (state["question"],), request.answer.custom_text or request.text)
+            await asyncio.to_thread(self._checkpoints.claim, key, request.resume_run_id, request.answer.question_id)
+            run = restore(state)
+            if run.evidence.scope != ReviewScope(actor, plan_id, request.conversation_id, run.run_id, version):
+                raise ValueError("REVIEW_RUN_CONFLICT")
+            run.latest = previous_reply
+            run.messages.append(combined)
+            if run.parent_messages:
+                run.parent_messages.append({"role": "user", "content": combined})
+            run.question = None
+            self._runs[key] = run
+        elif request.resume_run_id:
+            raise ValueError("REVIEW_RUN_CONFLICT")
         else:
-            rewritten = await rewrite_request(
-                client=context.client, model=context.model, text=request.message,
-                history=request.history, current_plan=_review_summary(snapshot),
-                selection=request.selection, execution=execution,
-            )
-            request_context = {"original_text": request.message, "rewrite": rewritten,
-                               "conversation_history": list(request.history),
-                               "clarification_answers": [], "selection": request.selection}
-        prior_answers = [(item["question"], item["answer"])
-                         for item in request_context.get("clarification_answers", [])]
-        current = request_context.get("clarification")
-        if current:
-            prior_answers.append((current["question"], current["answer"]))
-        combined = tuple(dict.fromkeys([*prior_answers, *answers]))
-        request_context["clarification_answers"] = [
-            {"question": q, "answer": a} for q, a in combined
-        ]
-        decision = await _plan(request_context, context, snapshot, source_registry, execution)
-        return snapshot, decision, request_context
+            if not request.text.strip() or checkpoint and checkpoint[0] in {"waiting_user", "running"}:
+                raise ValueError("REVIEW_RUN_CONFLICT")
+            if key not in self._runs and len(self._runs) >= 128:
+                old_key = next((entry for entry, state in self._runs.items() if not state.running), None)
+                if old_key is None:
+                    raise ValueError("REVIEW_RUN_CONFLICT")
+                self._runs.pop(old_key)
+            run = ReviewRun(version, replies=run.replies if run else {})
+            run.messages = [request.text]
+            scope = ReviewScope(actor, plan_id, request.conversation_id, run.run_id, version)
+            run.evidence = EvidenceLedger(scope)
+            await asyncio.to_thread(self._checkpoints.start, key, run, request.message_id, digest)
+            self._runs[key] = run
 
-    try:
-        prepared = await prepare()
-    except ReviewStepTimeout as exc:
-        return ReviewTurnResult("failed", str(exc), context.plan_version)
-
-    if isinstance(prepared, ReviewTurnResult):
-        return prepared
-    snapshot, decision, request_context = prepared
-    if decision.kind not in {"changes", "optimize"}:
-        pending = None
-        question = decision.clarification
-        if question is None and decision.kind == "clarify" and context.draft and context.draft.get("persistent"):
-            question = Clarification(decision.message or "请补充这次修改需要的信息。", ())
-        if question:
-            pending = PendingClarification(context.plan_id, context.plan_version, request.message,
-                                           question, tuple((item["question"], item["answer"])
-                                                           for item in request_context["clarification_answers"]))
-        return ReviewTurnResult(decision.kind, question.question if question else decision.message, context.plan_version,
-                                snapshot=snapshot, places=decision.places, clarification=pending,
-                                continuation=request_context, progress=decision.progress,
-                                candidate_groups=decision.candidate_groups)
-    result = await _finish_proposal(decision, context, snapshot, read, execution)
-    result.progress = deepcopy(decision.progress)
-    result.places = decision.places or result.progress.get("places", [])
-    if result.status in {"failed", "conflict"} and result.progress:
-        result.progress["remaining"] = [*result.progress.get("remaining", []), "完成行程提案的试算与提交"]
-        result.progress.setdefault("failures", []).append({"stage": "finalize", "reason": result.message})
-    return result
-
-
-# ============生成审核方案 ============
-def _review_summary(snapshot: dict) -> dict:
-    """给模型提供城市、日期范围和状态，具体行程由子智能体按需读取。"""
-    return {key: snapshot[key] for key in ("plan_version", "stage", "destination", "start_date", "end_date")
-            if key in snapshot}
-
-
-# ============安排模型与子任务 ============
-async def _plan(request_context, context, snapshot, source_registry, execution: ReviewExecution):
-    reader = ToolExecutor(source_registry)
-    read_context = ToolContext(actor_id=context.tool_context.actor_id)
-    # ============调用只读工具 ============
-    async def read_tool(name, args):
-        if name == "preview_review_changes" and args.get("plan_version") != context.plan_version:
-            return legacy_result(name, False, message="试算必须使用本轮绑定的行程版本", error_type="PlanConflict")
-        if name == "get_review_context":
-            day = args.get("day")
-            if args and (set(args) != {"day"} or type(day) is not int or day < 1):
-                return legacy_result(name, False, message="请输入有效的行程日期序号。", error_type="validation_error")
-            return legacy_result(name, True, deepcopy(review_context_for_day(snapshot, day)))
-        # This handler runs inside the child's private MCP server. The client Dispatcher owns retries.
-        return await reader.execute(name, args, read_context, allowed=source_registry.names)
-
-    write_registry = review_registry(context.plan_id, writable=True)
-    operations_schema = write_registry.get("apply_review_changes").input_schema["properties"]["operations"]
-    handlers = context.handlers
-    if handlers is None:
-        handlers = create_review_handlers(context.client, context.model, source_registry.ollama_schemas(), operations_schema, execution,
-                                          max_tools=context.max_tools, max_steps=context.max_steps)
-        selection = request_context.get("selection")
-        if selection and selection.get("kind") == "select_place" and "places" in selection:
-            # 恢复点已保存用户选择，不再执行同一批候选搜索。
-            handlers.pop("search_places", None)
-    summary = _review_summary(snapshot)
-    delegations = ReviewDelegations(handlers, TaskContext({**summary, "selection": request_context.get("selection")}, read_tool), context.max_tasks)
-    return await run_parent(client=context.client, model=context.model, request_context=request_context,
-                            snapshot=summary, delegations=delegations, max_steps=context.max_steps,
-                            max_tools=context.max_tools, execution=execution, concurrency=context.concurrency)
-
-
-
-# ============处理最终提案 ============
-async def _finish_proposal(decision, context, snapshot, read, execution: ReviewExecution):
-    if snapshot["stage"] != "review":
-        return ReviewTurnResult("failed", "行程已确认，只能查询。请返回编辑行程后再修改。", context.plan_version)
-    registry = review_registry(context.plan_id, writable=True)
-    name = "apply_review_changes" if decision.kind == "changes" else "optimize_review_routes"
-    args = {"plan_version": context.plan_version}
-    if decision.kind == "changes":
-        args["operations"] = decision.operations
-    try:
-        validate_arguments(registry.get(name), args)
-    except (ValidationError, ModelValidationError):
-        return ReviewTurnResult("failed", "审核提案不符合工具参数要求。", context.plan_version)
-    if not context.save_requested:
-        if context.draft is not None and decision.kind == "optimize" and not context.draft.get("persistent"):
-            return ReviewTurnResult("failed", "草稿暂只支持可逐项保存的编辑，请使用页面的路线优化功能。",
-                                    context.plan_version)
+        self._runs.move_to_end(key)
+        run.running = True
+        run.state = "running"
         try:
-            trial = await read("preview_review_changes", args)
-        except ReviewStepTimeout as exc:
-            return ReviewTurnResult("failed", str(exc), context.plan_version)
-        if not trial.success:
-            status = "conflict" if trial.error_type == "PlanConflict" else "failed"
-            return ReviewTurnResult(status, trial.message, context.plan_version)
-        return ReviewTurnResult("proposal" if trial.data["accepted"] else "failed",
-                                decision.message if trial.data["accepted"] else "试算未通过验收。",
-                                context.plan_version, trial.data.get("operations", decision.operations),
-                                trial.data, decision.kind)
-    if snapshot["stage"] != "review" or "review:write" not in context.tool_context.permissions:
-        return ReviewTurnResult("failed", "当前请求无权保存审核变更", context.plan_version)
+            run.history = await asyncio.to_thread(self._history.recent, key, 8)
+            result = await self._respond(run, plan, run.evidence)
 
-    try:
-        async with private_tool_session(registry, context.tool_context) as bound:
-            result = await execution.run(
-                ToolExecutor(bound).execute(name, args, context.tool_context, allowed={name}, timeout_seconds=None),
-                "保存审核变更",
+            # 即使持久化层异常，也先保存本进程内的真实提交回执，供 status 查询。
+            run.latest = result
+            run.state = result["status"]
+            stored_state = {**(run.saved_runtime or {}), "request_id": request.message_id, "digest": digest}
+            await asyncio.to_thread(self._checkpoints.save, key, run, result, stored_state)
+            run.replies[request.message_id] = (digest, result)
+            if len(run.replies) > 64:
+                run.replies.pop(next(iter(run.replies)))
+            # 生产环境应把本存储与计划提交纳入同一业务事务/Outbox 可靠交付。
+            await asyncio.to_thread(
+                self._history.append, key, request.message_id, digest, run.messages[-1],
+                result, run.tool_events, run.last_rewritten,
             )
-    except ReviewStepTimeout:
-        # 线程中已经开始的写入可能继续，不能自动重试。
-        return ReviewTurnResult("failed", "保存超时，结果待核实，请重新读取行程。", context.plan_version)
-    if result.success:
-        saved = result.data
-        applied = saved.get("applied", True)
-        message = "已保存审核变更。" if applied else saved.get("optimization_message") or "路线未调整。"
-        return ReviewTurnResult("saved" if applied else "answer", message,
-                                saved["plan_version"], decision.operations, saved)
-    if result.error_type == "PlanConflict":
-        return ReviewTurnResult("conflict", result.message, context.plan_version)
-    if result.error_type == "review_rejected":
-        return ReviewTurnResult("failed", result.message, context.plan_version, snapshot=result.error.details["preview"])
-    if result.error.code in {ErrorCode.INVALID_ARGUMENT, ErrorCode.PERMISSION_DENIED}:
-        return ReviewTurnResult("failed", result.message, context.plan_version)
-    try:
-        latest = await read("get_review_context", {})
-    except ReviewStepTimeout:
-        latest = None
-    current = latest.data if latest is not None and latest.success else None
-    return ReviewTurnResult("failed", "保存结果未知，请核对最新行程后再试。",
-                            current["plan_version"] if current else context.plan_version, snapshot=current)
+            return result
+        except asyncio.CancelledError:
+            saved = run.version != version
+            run.latest = self._reply(run, "clarify" if saved else "failed",
+                                    [{"kind": "commit", "commit_id": run.run_id, "plan_version": run.version}] if saved else [],
+                                    "行程修改已保存，连接已断开，请重新读取后继续。" if saved else "连接已断开。",
+                                    "REQUEST_CANCELLED")
+            run.replies[request.message_id] = (digest, run.latest)
+            await asyncio.to_thread(self._checkpoints.save, key, run, run.latest, {})
+            raise
+        except Exception as exc:
+            write_event("review.events", {"run_id": run.run_id, "event": "review_execution_failed", "type": type(exc).__name__})
+            saved_blocks = ([{"kind": "commit", "commit_id": run.run_id, "plan_version": run.version}]
+                            if run.version != version else [])
+            result = self._reply(run, "failed", saved_blocks,
+                "执行中断，已保存的修改仍保留，请重新读取后继续。", "REVIEW_EXECUTION_INTERRUPTED")
+            run.latest = result
+            await asyncio.to_thread(self._checkpoints.save, key, run, result, {})
+            return result
+        finally:
+            run.running = False
+
+    async def status(self, actor: str, plan_id: str, conversation_id: str, run_id: str | None = None) -> dict:
+        plan = await self._plan(plan_id)
+        key = actor, plan_id, conversation_id
+        run = self._runs.get(key)
+        if run and run.running:
+            return self._reply(run, "running", [], "正在处理。")
+        checkpoint = await asyncio.to_thread(self._checkpoints.get, key)
+        if checkpoint is None:
+            if run is None or run.latest is None or run_id and run.run_id != run_id:
+                raise LookupError("REVIEW_RUN_NOT_FOUND")
+            return run.latest
+        state, _, reply = checkpoint
+        if run_id and reply["run_id"] != run_id:
+            raise LookupError("REVIEW_RUN_NOT_FOUND")
+        if reply["plan_version"] != fingerprint(plan):
+            if state == "waiting_user":
+                stale = self._stale_reply(reply)
+                await asyncio.to_thread(self._checkpoints.invalidate, key, stale["run_id"], stale)
+                return stale
+            if state != "stale":
+                raise ValueError("STALE_PLAN_VERSION")
+        if state == "running":
+            return {**reply, "status": "running", "blocks": [], "message": "正在处理；请勿重复提交。"}
+        return reply
+
+    @staticmethod
+    def _stale_reply(reply: dict) -> dict:
+        return {**reply, "status": "stale", "blocks": [b for b in reply["blocks"] if b["kind"] != "question"],
+                "error": "STALE_PLAN_VERSION", "message": "行程已更新，旧问题已失效，请重新提出需求。"}
+
+    async def cancel(self, actor: str, plan_id: str, payload: dict) -> dict:
+        request = CancelReviewRun.model_validate(payload)
+        key = actor, plan_id, request.conversation_id
+        plan = await self._plan(plan_id)
+        if fingerprint(plan) != request.plan_version:
+            raise ValueError("STALE_PLAN_VERSION")
+        checkpoint = await asyncio.to_thread(self._checkpoints.get, key)
+        if not checkpoint or checkpoint[2]["run_id"] != request.run_id:
+            raise ValueError("REVIEW_RUN_CONFLICT")
+        status, state, reply = checkpoint
+        if status == "cancelled":
+            return reply
+        if status != "waiting_user":
+            raise ValueError("REVIEW_RUN_CONFLICT")
+        await asyncio.to_thread(self._checkpoints.claim, key, request.run_id, state["question"]["question_id"])
+        run = restore(state)
+        result = self._reply(run, "cancelled", [b for b in reply["blocks"] if b["kind"] != "question"],
+                             "已取消后续操作，已保存的修改仍保留。")
+        await asyncio.to_thread(self._checkpoints.save, key, run, result, {})
+        run.latest = result
+        self._runs[key] = run
+        return result
+
+    async def _plan(self, plan_id: str) -> dict:
+        plan, error = await asyncio.to_thread(self._load_plan, plan_id)
+        if error or plan is None:
+            raise LookupError("PLAN_NOT_FOUND")
+        return deepcopy(plan)
+
+    async def _respond(self, run: ReviewRun, plan: dict, ledger: EvidenceLedger) -> dict:
+        try:
+            adapter = self._adapter()
+        except (ValueError, RuntimeError):
+            return self._reply(run, "failed", [], "模型尚未配置。", "MODEL_UNAVAILABLE")
+
+        can_edit = plan.get("planning", {}).get("stage") == "review"
+        runtime = ReviewRuntime(run, plan, ledger, adapter)
+        restore_runtime(runtime)
+        try:
+            with run.budget.active():
+                async with review_tool_session(runtime, "parent") as registry:
+                    result = await self._run_parent(runtime, registry, can_edit)
+                # MCP 超时先结束客户端等待；服务端短事务在会话清理时才收齐结果。
+                if runtime.applied is not None and result["plan_version"] != run.version:
+                    return self._committed_reply(runtime, result.get("error") or "REQUEST_INTERRUPTED")
+                return result
+        except ReviewPaused:
+            run.expires_at = time() + WAIT_SECONDS
+            run.question["expires_at"] = run.expires_at
+            blocks = [*runtime.ledger.facts.values(), *runtime.candidate_deliveries]
+            groups = list(runtime.ledger.candidate_groups)
+            for ref in groups:
+                verified = delivery_blocks(Delivery(kind="candidates", refs=[ref]), runtime.ledger) or []
+                blocks.extend(b for b in verified if b not in blocks)
+            blocks.extend(block for commit in runtime.commits for block in commit.blocks)
+            run.saved_runtime = snapshot(runtime)
+            return self._reply(run, "waiting_user", [*blocks, run.question], "请回答后继续。")
+        finally:
+            await adapter.aclose()
+
+    @staticmethod
+    def _parent_context(runtime: ReviewRuntime, can_edit: bool) -> dict:
+        plan = runtime.plan
+        return {
+            "plan_version": runtime.run.version, "stage": plan.get("planning", {}).get("stage"),
+            "can_edit": can_edit, "rewritten_plan": runtime.rewritten.model_dump(mode="json"),
+            "anchors": [{key: item[key] for key in ("day", "item_id", "title", "category") if key in item}
+                        for item in plan.get("itinerary", ()) if item.get("category") != "home_anchor"],
+            "pending_items": [{key: item[key] for key in ("item_id", "title", "category") if key in item}
+                              for item in plan.get("planning", {}).get("unscheduled_items", ()) if item.get("manual_pending")],
+            "already_saved": [{"commit_id": commit.commit_id,
+                               "operations": [{key: op[key] for key in ("action", "item_id") if key in op}
+                                              for op in commit.operations]} for commit in runtime.commits],
+        }
+
+    async def _parent_messages(self, runtime: ReviewRuntime, can_edit: bool) -> tuple[RewrittenPlan, list[dict]]:
+        """Resolve the latest answer without losing the parent's completed tool transcript."""
+        run = runtime.run
+        dialogue = [entry for turn in run.history for entry in turn.as_messages()]
+        if run.parent_messages:
+            completed = self._parent_context(runtime, can_edit)["already_saved"]
+            dialogue.append({"role": "assistant", "content": json.dumps({"already_saved": completed}, ensure_ascii=False)})
+        dialogue.extend({"role": "user", "content": text} for text in run.messages)
+        rewritten = await rewrite_user_intent(runtime.adapter, dialogue, runtime.plan, run.budget)
+        runtime.rewritten = rewritten
+        run.last_rewritten = rewritten.rewritten_prompt
+        if rewritten.needs_clarification:
+            run.question = question_block(rewritten.question or clarification(rewritten.clarification_question or "请补充具体要求。"))
+            if run.question is None:
+                raise ReviewModelError("MODEL_SCHEMA_INVALID")
+            raise ReviewPaused()
+        current = json.dumps(self._parent_context(runtime, can_edit), ensure_ascii=False)
+        if not run.parent_messages:
+            run.parent_messages = [{"role": "system", "content": PARENT_PROMPT},
+                                   {"role": "system", "content": current}, *dialogue]
+        else:
+            # Remaining task indexes belong to the new plan, not the pre-answer plan.
+            runtime.completed_search_tasks.clear()
+            for entry in run.parent_messages:
+                if entry["role"] == "system" and entry["content"].startswith('{"plan_version":'):
+                    entry["content"] = current
+            run.parent_messages.append({"role": "system", "content":
+                "仅执行回答后的剩余目标；already_saved已保存，禁止重复提交。最新回答取消的修改不得继续执行。"})
+        return rewritten, run.parent_messages
+
+    async def _run_parent(self, runtime: ReviewRuntime, registry, can_edit: bool) -> dict:
+        run, plan, ledger, adapter = runtime.run, runtime.plan, runtime.ledger, runtime.adapter
+        try:
+            with run.budget.active():
+                rewritten, messages = await self._parent_messages(runtime, can_edit)
+                has_edit_task = any(task.type == "edit" for task in rewritten.tasks)
+                if has_edit_task and not can_edit and plan.get("planning", {}).get("stage") is not None:
+                    return self._reply(run, "failed", [], "当前行程不可修改，请先进入审核编辑阶段。", "PLAN_NOT_EDITABLE")
+
+                # 3. 执行 ReAct 推理循环（最多 2 轮纠错）
+                for attempt in range(2):
+                    answer = await run_agent(
+                        adapter,
+                        "parent",
+                        messages,
+                        registry,
+                        runtime.context,
+                        run.budget,
+                        schema=ParentDelivery.model_json_schema(),
+                        required_tool="apply_review_changes" if (attempt and has_edit_task and runtime.applied is None) else None,
+                        tool_events=run.tool_events,
+                    )
+                    delivery = ParentDelivery.model_validate_json(answer.content)
+
+                    pending_task = next((task for task in delivery.tasks if task.status == "clarify"), None)
+                    if pending_task or delivery.kind == "clarify":
+                        question = (pending_task.question or clarification(pending_task.message or pending_task.label)) if pending_task else clarification("请补充具体要求。")
+                        run.question = question_block(question)
+                        if run.question is None:
+                            raise ReviewModelError("MODEL_SCHEMA_INVALID")
+                        messages.append({"role": "assistant", "content": answer.content})
+                        raise ReviewPaused()
+                    # 如果已经成功调用 apply_review_changes 落库，直接构造最终成功响应
+                    if runtime.applied is not None:
+                        incomplete = any(task.status != "done" for task in delivery.tasks)
+                        return self._committed_reply(runtime, "TASK_EXECUTION_INCOMPLETE" if incomplete else None, delivery)
+
+                    if delivery.kind == "review":
+                        mixed = task_delivery(delivery, ledger)
+                        if mixed and not has_edit_task:
+                            if mixed.has_failed:
+                                return self._reply(run, "failed", mixed.blocks, "部分任务执行失败。", "TASK_EXECUTION_FAILED")
+                            if mixed.has_pending:
+                                return self._reply(run, "clarify", mixed.blocks, "请补充所需信息。")
+                            return self._reply(run, "done", mixed.blocks, "已整理可核验的结果。")
+                        blocks = None
+                    else:
+                        blocks = delivery_blocks(Delivery(kind=delivery.kind, refs=delivery.refs), ledger)
+
+                    if blocks is not None and not has_edit_task:
+                        if delivery.kind == "clarify":
+                            run.question = question_block(clarification(rewritten.clarification_question or "请补充具体要求。"))
+                            raise ReviewPaused()
+                        return self._reply(run, "done", blocks, "已整理可核验的结果。")
+
+                    if answer.corrected_final:
+                        break
+
+                    if not attempt:
+                        write_event("review.events", {"run_id": run.run_id, "event": "parent_evidence_rejected"})
+                        correction = (
+                            "用户包含修改意图，请先通过搜索/查询获取真实证据 ID，再调用 apply_review_changes 完成修改并落库。"
+                            if has_edit_task
+                            else "交付引用未通过账本校验，请先调用工具查询或检索，仅引用本轮工具返回的真实 ID。"
+                        )
+                        messages.append({"role": "system", "content": correction})
+
+        except ReviewModelError as exc:
+            if runtime.applied is not None:
+                return self._committed_reply(runtime, exc.code)
+            if not exc.allows_evidence_fallback:
+                message = {
+                    "STALE_PLAN_VERSION": "行程已变化，刷新后再操作。",
+                    "PERMISSION_DENIED": "当前没有权限操作这份行程。",
+                    "TOOL_ARGUMENT_INVALID": "参数校验未通过，请补充日期或地点后重试。",
+                }.get(exc.code, "暂时无法完成这次操作。")
+                return self._reply(run, "failed", [], message, exc.code)
+            error = exc.code
+        else:
+            error = "UNVERIFIED_RESULT"
+
+        if runtime.applied is not None:
+            return self._committed_reply(runtime, error)
+
+        # 故障自愈：若搜索已拿到候选但模型最后一步输出格式异常，降级返回候选列表
+        pending_with_evidence = [task for task in runtime.pending if task.candidates]
+        if not ledger.candidate_groups and len(pending_with_evidence) == 1:
+            task = pending_with_evidence.pop()
+            runtime.record_search(task, list(task.candidates))
+        has_edit_task = runtime.rewritten is not None and any(task.type == "edit" for task in runtime.rewritten.tasks)
+        if not has_edit_task and 0 < len(ledger.candidate_groups) <= 8:
+            blocks = delivery_blocks(Delivery(kind="candidates", refs=list(ledger.candidate_groups)), ledger)
+            if blocks:
+                return self._reply(run, "done", [*ledger.facts.values(), *blocks], "已为您找到以下真实地点：")
+
+        return self._reply(run, "failed", [], "未能完成操作，请稍后重试或补充具体信息。", error)
+
+    def _committed_reply(self, runtime: ReviewRuntime, error: str | None = None,
+                         delivery: ParentDelivery | None = None) -> dict:
+        blocks = [*runtime.ledger.facts.values(), *runtime.candidate_deliveries]
+        blocks.extend({"kind": "place_detail", **detail.model_dump(mode="json")}
+                      for detail in runtime.ledger.place_details(runtime.ledger.scope))
+        for commit in runtime.commits:
+            for block in commit.blocks:
+                if block not in blocks:
+                    blocks.append(block)
+        groups: dict[int, list[str]] = {}
+        for ref, group in runtime.ledger.candidate_groups.items():
+            groups.setdefault(id(group), []).append(ref)
+        for refs in groups.values():
+            evidence = delivery_blocks(Delivery(kind="candidates", refs=refs), runtime.ledger)
+            if evidence:
+                blocks.extend(block for block in evidence if block not in blocks)
+        if delivery:
+            for task in delivery.tasks:
+                if task.kind == "edit":
+                    continue
+                verified = task_delivery(ParentDelivery(kind="review", tasks=[task]), runtime.ledger)
+                if verified:
+                    blocks.extend(block for block in verified.blocks
+                                  if block["kind"] != "task_status" and block not in blocks)
+        message = "部分修改已保存，后续操作未完成，请重新读取后继续。" if error else "已完成修改并更新行程。"
+        warnings = list(dict.fromkeys(warning for commit in runtime.commits for warning in commit.warnings))
+        if warnings:
+            message += f"（提示：{'；'.join(warnings)}）"
+        return self._reply(runtime.run, "clarify" if error else "done", blocks, message, error)
+
+    @staticmethod
+    def _reply(run: ReviewRun, status: str, blocks: list[dict], message: str, error: str | None = None) -> dict:
+        try:
+            blocks = public_blocks(blocks)
+        except (ValidationError, ValueError, TypeError):
+            receipts = []
+            for block in blocks:
+                if block.get("kind") == "commit":
+                    receipts.extend(public_blocks([block]))
+            blocks = receipts
+            status, message, error = "failed", "结果格式未通过校验；已保存的修改仍保留，请重新读取后重试。", "INVALID_REVIEW_BLOCKS"
+        return {
+            "schema_version": 1,
+            "run_id": run.run_id,
+            "plan_version": run.version,
+            "status": status,
+            "blocks": blocks,
+            "message": message,
+            "error": error,
+            "usage": {
+                "rounds": run.budget.rounds,
+                "model_requests": run.budget.requests,
+                "tool_calls": run.budget.tools,
+                "map_requests": run.budget.map_requests,
+            },
+        }

@@ -65,9 +65,12 @@ def _output_schema(spec: ToolSpec) -> dict | None:
     return schema
 
 
-def bind_registry(session: Any, registry: ToolRegistry) -> ToolRegistry:
+def bind_registry(session: Any, registry: ToolRegistry, definitions: list[types.Tool] | None = None) -> ToolRegistry:
     """The client uses the same Pydantic models and trusted policy as the server."""
-    return ToolRegistry(replace(spec, handler=_mcp_handler(session, spec.name, typed=spec.output_model is not None),
+    discovered = {tool.name: tool for tool in definitions} if definitions is not None else None
+    return ToolRegistry(replace(spec,
+                                input_contract=discovered[spec.name].inputSchema if discovered is not None else spec.input_contract,
+                                handler=_mcp_handler(session, spec.name, typed=spec.output_model is not None),
                                 via_mcp=True) for spec in registry.all())
 
 
@@ -83,9 +86,9 @@ async def private_tool_session(registry: ToolRegistry, context: ToolContext | No
         try:
             async with ToolClientSession(reader, writer) as session:
                 await session.initialize()
-                await session.list_tools()
+                definitions = await session.list_tools()
                 try:
-                    yield bind_registry(session, registry)
+                    yield bind_registry(session, registry, definitions.tools)
                 except (Exception, asyncio.CancelledError) as exc:
                     # Preserve the caller's error across the SDK task-group cleanup.
                     interrupted = exc

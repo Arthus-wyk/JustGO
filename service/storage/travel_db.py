@@ -177,11 +177,17 @@ def write_map_cache(cache_key: str, payload: Any, ttl_seconds: int) -> None:
             )
 
 
-def save_plan(plan: dict[str, Any]) -> None:
+def save_plan(plan: dict[str, Any], *, expected_version: str | None = None) -> None:
+    from service.storage.planning_jobs import PlanConflict, fingerprint, transaction
     from service.travel.planning import itinerary_for_storage
     ensure_schema()
-    with connect() as conn:
+    with (transaction() if expected_version is not None else connect()) as conn:
         with conn.cursor() as cursor:
+            if expected_version is not None:
+                cursor.execute("SELECT * FROM travel_plans WHERE plan_id=%s FOR UPDATE", (plan["plan_id"],))
+                row = cursor.fetchone()
+                if not row or fingerprint(row_to_plan(row)) != expected_version:
+                    raise PlanConflict("行程已更新，请重新读取行程。")
             cursor.execute(
                 """
                 INSERT INTO travel_plans (
@@ -244,7 +250,7 @@ def save_plan(plan: dict[str, Any]) -> None:
                     constraints_json = VALUES(constraints_json),
                     pace = VALUES(pace),
                     notes = VALUES(notes),
-                    updated_at = VALUES(updated_at),
+                    updated_at = IF(%(compare_version)s, GREATEST(UTC_TIMESTAMP(),updated_at + INTERVAL 1 SECOND), VALUES(updated_at)),
                     itinerary = VALUES(itinerary),
                     routes = VALUES(routes),
                     recommendations = VALUES(recommendations),
@@ -268,6 +274,7 @@ def save_plan(plan: dict[str, Any]) -> None:
                     "notes": plan["notes"],
                     "created_at": plan["created_at"],
                     "updated_at": plan["updated_at"],
+                    "compare_version": expected_version is not None,
                     "itinerary": _json_dumps(itinerary_for_storage(plan)),
                     "routes": _json_dumps(compact_routes(plan.get("routes") or [])),
                     "recommendations": _json_dumps(plan["recommendations"]),

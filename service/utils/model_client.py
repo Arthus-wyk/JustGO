@@ -12,16 +12,17 @@ from jsonschema import ValidationError, validate
 
 from service.config import get_env_or_dotenv as env
 from ollama import AsyncClient
-from service.utils.request_log import instrument_client
+from service.utils.request_log import instrument_client, model_wire_policy
 
 logger = logging.getLogger(__name__)
 
 
 class StructuredOutputError(ValueError):
-    def __init__(self, code: str, message: str, *, content: str = ""):
+    def __init__(self, code: str, message: str, *, content: str = "", path: str = "$"):
         super().__init__(message)
         self.code = code
         self.content = content
+        self.path = path
 
 
 def structured_messages(messages: list, schema: dict) -> list:
@@ -39,7 +40,7 @@ def structured_messages(messages: list, schema: dict) -> list:
     return [*messages, {"role": "system", "content": instruction}]
 
 
-def decode_structured_output(content: str | None, schema: dict) -> tuple[dict, bool]:
+def decode_structured_output(content: str | None, schema: dict, *, allow_repair: bool = True) -> tuple[dict, bool]:
     """Decode final JSON and report syntax recovery after validating the original schema."""
     if not isinstance(content, str) or not content.strip():
         raise StructuredOutputError("empty_output", "模型返回了空的结构化结果。")
@@ -47,6 +48,8 @@ def decode_structured_output(content: str | None, schema: dict) -> tuple[dict, b
     try:
         payload = json.loads(content)
     except json.JSONDecodeError:
+        if not allow_repair:
+            raise StructuredOutputError("invalid_json", "模型返回的 JSON 无法解析。") from None
         try:
             payload = repair_json(content, skip_json_loads=True)
         except (ValueError, TypeError, RecursionError):
@@ -64,8 +67,10 @@ def decode_structured_output(content: str | None, schema: dict) -> tuple[dict, b
         if exc.validator == "required":
             missing = [key for key in exc.validator_value if key not in exc.instance]
             detail += " 缺少字段 " + ", ".join(missing)
+            if missing:
+                path += f".{missing[0]}"
         raise StructuredOutputError("invalid_schema", "模型结果不符合 JSON Schema。" + detail,
-                                    content=content) from None
+                                    content=content, path=path) from None
     return payload, repaired
 
 
@@ -73,6 +78,9 @@ class OllamaClient(AsyncClient):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         instrument_client(self._client)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
 
     async def chat(self, *, tool_choice=None, parallel_tool_calls=None, **kwargs):
         # Ollama lacks tool_choice; the caller must validate the returned invocation.
@@ -93,7 +101,9 @@ class OllamaClient(AsyncClient):
         if reason in {"length", "max_tokens"}:
             raise StructuredOutputError("truncated_output", "模型结构化结果被截断。")
         if not response.message.tool_calls:
-            parsed, repaired = decode_structured_output(response.message.content, schema)
+            parsed, repaired = decode_structured_output(
+                response.message.content, schema, allow_repair=model_wire_policy.get() is None,
+            )
             if repaired:
                 response.message.content = json.dumps(parsed, ensure_ascii=False)
 
@@ -211,23 +221,23 @@ def response_chunk(message, usage=None):
 def validate_tool_calls(calls: list[dict]) -> None:
     """Reject the whole provider batch before any tool call reaches execution."""
     if not isinstance(calls, list):
-        raise ValueError("模型工具调用必须是列表")
+        raise StructuredOutputError("invalid_tool_response", "模型工具调用必须是列表")
     for call in calls:
         function = call.get("function") if isinstance(call, dict) else None
         if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not function["name"].strip():
-            raise ValueError("模型工具调用缺少有效的函数名称")
+            raise StructuredOutputError("invalid_tool_response", "模型工具调用缺少有效的函数名称")
         arguments = function.get("arguments")
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
             except ValueError as exc:
-                raise ValueError("模型工具参数不是有效 JSON") from exc
+                raise StructuredOutputError("invalid_tool_response", "模型工具参数不是有效 JSON") from exc
         if not isinstance(arguments, dict):
-            raise ValueError("模型工具参数必须是 JSON 对象")
+            raise StructuredOutputError("invalid_tool_response", "模型工具参数必须是 JSON 对象")
         try:
             json.dumps(arguments, allow_nan=False)
         except (TypeError, ValueError) as exc:
-            raise ValueError("模型工具参数不是有效 JSON") from exc
+            raise StructuredOutputError("invalid_tool_response", "模型工具参数不是有效 JSON") from exc
 
 
 class OpenAICompatibleClient:
@@ -262,24 +272,34 @@ class OpenAICompatibleClient:
             response = await client.post(self.base_url + "/chat/completions", json=payload)
             response.raise_for_status()
             data = response.json()
-            choice = data["choices"][0]
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list):
+                raise StructuredOutputError("invalid_model_response", "模型响应缺少有效的候选列表。")
+            if not choices:
+                raise StructuredOutputError("empty_model_choices", "模型接口没有返回任何候选响应，未能继续执行。")
+            choice = choices[0]
             message = choice["message"]
             if message.get("refusal"):
-                raise ValueError(f"模型拒绝生成结果：{message['refusal']}")
+                raise StructuredOutputError("model_refused", f"模型拒绝生成结果：{message['refusal']}")
             finish_reason = choice.get("finish_reason")
             if finish_reason == "tool_calls" and not message.get("tool_calls"):
                 raise StructuredOutputError("invalid_tool_response", "模型声明工具调用但未返回调用内容。")
-            if finish_reason == "length" and isinstance(format, dict) and not message.get("tool_calls"):
-                logger.info("Structured output truncated model=%s usage=%s", model, data.get("usage"))
+            log_provider_data = model_wire_policy.get() is None
+            diagnostic_usage = data.get("usage") if log_provider_data else None
+            if finish_reason == "length" and (not log_provider_data or
+                                               (isinstance(format, dict) and not message.get("tool_calls"))):
+                logger.info("Structured output truncated model=%s usage=%s", model, diagnostic_usage)
                 raise StructuredOutputError("truncated_output", "模型结构化结果被截断。")
-            if finish_reason in {"length", "content_filter"}:
+            if finish_reason == "content_filter":
+                raise StructuredOutputError("model_refused", f"模型响应未完整生成：{finish_reason}")
+            if finish_reason == "length":
                 raise ValueError(f"模型响应未完整生成：{finish_reason}")
             validate_tool_calls(message.get("tool_calls") or [])
             if isinstance(format, dict) and not message.get("tool_calls"):
-                parsed, repaired = decode_structured_output(message.get("content"), format)
+                parsed, repaired = decode_structured_output(message.get("content"), format, allow_repair=log_provider_data)
                 if repaired:
                     logger.info("Repaired structured output model=%s finish_reason=%s usage=%s",
-                                model, finish_reason, data.get("usage"))
+                                model, finish_reason if log_provider_data else None, diagnostic_usage)
                     message = {**message, "content": json.dumps(parsed, ensure_ascii=False)}
             result = response_chunk(message, data.get("usage"))
             result.finish_reason = finish_reason

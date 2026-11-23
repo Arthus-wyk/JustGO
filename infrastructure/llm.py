@@ -41,6 +41,7 @@ class RetryConfig:
 
     # Only attempt authentication recovery this many times.
     max_auth_recoveries: int = 1
+    repair_structured_output: bool = True
 
 
 # ============================================================
@@ -306,6 +307,7 @@ async def request_model_with_retry(
     response_format: str | dict[str, Any] | None = None,
     stage: str | None = None,
     max_output_tokens: int | None = None,
+    tool_choice: str | None = None,
 ) -> tuple[NormalizedResponse | None, list[Any], str | None]:
     """
     Request the model with retry and recovery logic.
@@ -329,6 +331,7 @@ async def request_model_with_retry(
     options = {"temperature": 0}
     if max_output_tokens is not None:
         options["num_predict"] = max_output_tokens
+    tool_options = {"tool_choice": tool_choice} if tool_choice is not None else {}
 
     consecutive_529 = 0
     context_compression_count = 0
@@ -370,6 +373,7 @@ async def request_model_with_retry(
                     tools=tools,
                     stream=True,
                     options=options,
+                    **tool_options,
                     **({"format": response_format} if response_format else {}),
                 )
 
@@ -386,6 +390,7 @@ async def request_model_with_retry(
                     tools=tools,
                     stream=False,
                     options=options,
+                    **tool_options,
                     **({"format": response_format} if response_format else {}),
                 )
 
@@ -443,7 +448,7 @@ async def request_model_with_retry(
                     attempt=attempt, streamed=streaming_enabled, duration_seconds=perf_counter() - request_started,
                     error=exc, status_code=None, will_retry=False,
                 )
-            if (config.max_attempts > 1 and isinstance(response_format, dict)
+            if (config.repair_structured_output and config.max_attempts > 1 and isinstance(response_format, dict)
                     and exc.code in {"invalid_schema", "invalid_json", "empty_output"}):
                 correction = [*current_messages]
                 if exc.content:

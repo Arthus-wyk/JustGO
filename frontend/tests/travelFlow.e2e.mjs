@@ -72,17 +72,56 @@ try {
   assert.equal(await duration.inputValue(), minutes);
 
   await page.getByRole('button', { name: '路线助手' }).click();
+  await page.getByRole('textbox', { name: '输入路线问题' }).fill('第一天西湖预计停留多久？');
+  await page.getByRole('button', { name: '发送' }).click();
+  await page.getByRole('region', { name: '路线助手' }).getByText(new RegExp(`停留 ${minutes} 分钟`)).waitFor();
+  const beforeBudgetEdit = (await get('')).plan;
   await page.getByRole('textbox', { name: '输入路线问题' }).fill('请将总预算改为 4900 元');
   await page.getByRole('button', { name: '发送' }).click();
-  const saveProposal = page.getByRole('button', { name: '确认并保存' });
-  await saveProposal.waitFor().catch(async error => {
-    throw new Error(`路线助手未生成可保存的试算：${await page.getByRole('log').innerText()}`, { cause: error });
-  });
-  assert.equal((await get('')).plan.budget, 5000);
-  await saveProposal.click();
-  await page.getByText(/已保存调整，路线和日程已更新/).waitFor();
+  const budget = page.getByRole('spinbutton', { name: '调整总预算（元）' });
+  const undo = page.getByRole('button', { name: '撤回', exact: true });
+  await undo.waitFor();
+  assert.equal(await page.getByRole('button', { name: '确认保存', exact: true }).count(), 0);
+  await page.getByText('预算 5000 → 4900', { exact: true }).waitFor();
+  const linkedBudget = (await get('')).plan;
+  const linkedAudit = (await get('/planning/audit')).audit;
+  assert.deepEqual({ ...linkedBudget, updated_at: beforeBudgetEdit.updated_at }, { ...beforeBudgetEdit, budget: 4900 });
   await page.reload();
-  assert.equal((await get('')).plan.budget, 4900);
+  await page.getByRole('button', { name: '路线助手' }).click();
+  await undo.click();
+  await page.getByText('已撤回修改', { exact: true }).waitFor();
+  const restoredBudget = (await get('')).plan;
+  assert.deepEqual({ ...restoredBudget, updated_at: beforeBudgetEdit.updated_at }, beforeBudgetEdit);
+
+  await page.getByRole('button', { name: '关闭聊天' }).click();
+  await page.locator('.review-costs > summary').click();
+  await budget.fill('4950');
+  await budget.fill('4900');
+  await page.locator('#review-save').click();
+  await page.getByText('所有修改已保存', { exact: true }).waitFor();
+  const manualBudget = (await get('')).plan;
+  assert.deepEqual({ ...manualBudget, updated_at: linkedBudget.updated_at }, linkedBudget);
+  assert.deepEqual((await get('/planning/audit')).audit, linkedAudit);
+  await budget.fill('5000');
+  await page.locator('#review-save').click();
+  await page.getByText('所有修改已保存', { exact: true }).waitFor();
+  assert.equal((await get('')).plan.budget, 5000);
+  await page.getByRole('button', { name: '路线助手' }).click();
+
+  const beforeActivityEdit = (await get('')).plan;
+  await page.getByRole('textbox', { name: '输入路线问题' }).fill('把第一天西湖停留时间改成 120 分钟，预计费用改为 88 元。');
+  await page.getByRole('button', { name: '发送' }).click();
+  await undo.waitFor();
+  // 直接提交后，新的行程版本触发读取已持久化撤回卡。
+  await page.locator('.review-undo-card').getByText(/预计费用 .*→ 88/).waitFor();
+  const changedVisit = (await get('')).plan.itinerary.find(item => item.item_id === visits[0].item_id);
+  assert.equal(changedVisit.duration_minutes, 120);
+  assert.equal(changedVisit.estimated_cost, 88);
+  await undo.click();
+  await page.locator('.review-undo-card').filter({ hasText: '地点详情修改' }).getByText('已撤回', { exact: true }).waitFor();
+  const restoredActivity = (await get('')).plan;
+  assert.deepEqual({ ...restoredActivity, updated_at: beforeActivityEdit.updated_at }, beforeActivityEdit);
+  await page.getByRole('button', { name: '关闭聊天' }).click();
   await page.getByRole('button', { name: '确认并生成行程单' }).click();
   await page.waitForURL('**/sheet');
   await page.getByRole('heading', { name: /杭州.*路书/ }).waitFor();
@@ -90,6 +129,7 @@ try {
   assert.equal(confirmed.planning.stage, 'confirmed');
   assert.equal(confirmed.itinerary.find(item => item.item_id === visits[0].item_id).duration_minutes, Number(minutes));
   assert.equal((await get('/sheet')).sheet.days.length, 3);
+
 } finally {
   await browser.close();
 }

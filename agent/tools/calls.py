@@ -48,6 +48,8 @@ def model_tools(registry, available: list[str]) -> list[dict[str, Any]]:
         if s["function"]["name"] in available
     ]
     for schema in schemas:
+        if registry.get(schema["function"]["name"]).metadata.get("terminal"):
+            continue
         parameters = schema["function"]["parameters"]
         parameters.setdefault("properties", {})["_retry_of"] = {
             "type": ["string", "null"] if schema["function"]["name"] == "update_travel_profile" else "string",

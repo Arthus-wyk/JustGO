@@ -33,6 +33,7 @@ from service.storage.memory_store import (
 )
 from service.travel.recommendation_ranker import rank_candidates
 from service.travel.tool_verification import verify_tool_result
+from service.storage.planning_jobs import PlanConflict, fingerprint
 from service.storage.travel_db import (
     database_error,
     delete_plan,
@@ -380,6 +381,16 @@ def create_travel_plan(
     }
 
 
+def _save_plan_update(plan: dict[str, Any], original_version: str) -> dict[str, Any] | None:
+    try:
+        save_plan(plan, expected_version=original_version)
+    except PlanConflict as exc:
+        return {"success": False, "message": str(exc), "error_type": "validation_error"}
+    except Exception as exc:
+        return database_error(exc)
+    return None
+
+
 def update_travel_profile(
     plan_id: str,
     updates: TravelProfileUpdates,
@@ -410,6 +421,7 @@ def update_travel_profile(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
 
     if not updates:
         return {
@@ -487,10 +499,9 @@ def update_travel_profile(
 
     plan["updated_at"] = now()
 
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
 
     return {
         "success": True,
@@ -519,6 +530,7 @@ def add_itinerary_item(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
 
     if isinstance(day, bool) or not isinstance(day, int) or day < 1:
         return {
@@ -595,10 +607,9 @@ def add_itinerary_item(
     _remove_routes_for_items(plan, existing_day_item_ids)
     plan["updated_at"] = now()
 
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
 
     return {
         "success": True,
@@ -619,6 +630,7 @@ def update_itinerary_item(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
 
     if not updates:
         return {
@@ -706,10 +718,9 @@ def update_itinerary_item(
     _remove_routes_for_items(plan, {item_id})
     plan["updated_at"] = now()
 
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
 
     return {
         "success": True,
@@ -778,6 +789,7 @@ def delete_itinerary_item(plan_id: str, item_id: str) -> dict[str, Any]:
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
 
     item = next(
         (entry for entry in plan.get("itinerary", []) if entry.get("item_id") == item_id),
@@ -793,10 +805,9 @@ def delete_itinerary_item(plan_id: str, item_id: str) -> dict[str, Any]:
     _remove_routes_for_items(plan, {item_id})
     plan["updated_at"] = now()
 
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
 
     affected_items = [
         entry.get("item_id")
@@ -821,6 +832,7 @@ def move_itinerary_item(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
     if isinstance(target_day, bool) or not isinstance(target_day, int) or target_day < 1:
         return {"success": False, "message": "target_day must be a positive integer."}
     time_ok, time_error = validate_time_of_day(target_time_of_day)
@@ -850,10 +862,9 @@ def move_itinerary_item(
         item["requested_time"] = target_time_of_day
     _remove_routes_for_items(plan, {item_id})
     plan["updated_at"] = now()
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
 
     affected_days = list(dict.fromkeys(day for day in (old_day, target_day) if isinstance(day, int)))
     affected_item_ids = [
@@ -880,6 +891,7 @@ def update_itinerary_routes(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
 
     existing = {
         route.get("route_id"): route
@@ -927,10 +939,9 @@ def update_itinerary_routes(
 
     plan["routes"] = list(existing.values())
     plan["updated_at"] = now()
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
     return {"success": True, "routes": saved_routes}
 
 
@@ -965,6 +976,7 @@ def reconcile_travel_plan(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
     if not isinstance(travel_mode, str) or travel_mode.upper() not in {
         "DRIVE", "WALK", "BICYCLE", "TWO_WHEELER", "TRANSIT",
     }:
@@ -1044,10 +1056,9 @@ def reconcile_travel_plan(
             )
 
     plan["updated_at"] = now()
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
     return {
         "success": not route_errors,
         "plan_id": plan_id,
@@ -1107,6 +1118,7 @@ def add_recommendation(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
 
     tags = tags or []
     tags_ok, tags_error = validate_list(tags, "tags")
@@ -1147,10 +1159,9 @@ def add_recommendation(
     plan["recommendations"].append(recommendation)
     plan["updated_at"] = now()
 
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
 
     return {
         "success": True,
@@ -1167,6 +1178,7 @@ def update_recommendation(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
 
     if not updates:
         return {
@@ -1225,10 +1237,9 @@ def update_recommendation(
 
     plan["updated_at"] = now()
 
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
 
     return {
         "success": True,
@@ -1246,6 +1257,7 @@ def add_budget_item(
     plan, error = get_plan(plan_id)
     if error is not None:
         return error
+    original_version = fingerprint(plan)
 
     amount_ok, amount_error = validate_non_negative_number(amount, "amount")
     if not amount_ok:
@@ -1264,10 +1276,9 @@ def add_budget_item(
     plan["budget_items"].append(item)
     plan["updated_at"] = now()
 
-    try:
-        save_plan(plan)
-    except Exception as exc:
-        return database_error(exc)
+    error = _save_plan_update(plan, original_version)
+    if error is not None:
+        return error
 
     return {
         "success": True,

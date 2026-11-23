@@ -47,6 +47,9 @@ export default function ReviewPage({ api, refreshPlans }) {
   const pendingEdits = useRef([]);
   const queuedSave = useRef(null);
   const failedBatch = useRef(null);
+  const editLink = useRef(null);
+  const [undoCard, setUndoCard] = useState(null);
+  const [retryDraftId, setRetryDraftId] = useState(null);
   const savedVersion = useRef(null);
   const savedPlan = useRef(null);
   const draftRevision = useRef(0);
@@ -61,6 +64,7 @@ export default function ReviewPage({ api, refreshPlans }) {
   const [mapBusy, setMapBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const requestBusy = useRef(false);
+  const reloadLock = useRef(false);
   const [error, setError] = useState("");
   const [activeIssue, setActiveIssue] = useState(null);
   const [dragged, setDragged] = useState(null);
@@ -87,10 +91,19 @@ export default function ReviewPage({ api, refreshPlans }) {
       draftRevision.current += 1; setDraftMaps(null);
       pendingEdits.current = [];
       failedBatch.current = null;
+      editLink.current = null;
+      setUndoCard(null);
+      setRetryDraftId(null);
       setEdits([]); setFormDrafts({}); setEditorVersion(value => value + 1);
       setDismissedHotel(null); setPreferredHotelItem(null);
       setPlan(data.plan); setBudget(data.plan.budget); setAudit(check.audit); setDay(1); setUncertain(false);
-    }).catch((cause) => { if (active) setError(cause.message); });
+    }).catch((cause) => { if (active) setError(cause.message); }).finally(() => {
+      if (active && reloadLock.current) {
+        reloadLock.current = false;
+        requestBusy.current = false;
+        setBusy(false);
+      }
+    });
     return () => { active = false; };
   }, [api, planId, navigate, revision]);
   useEffect(() => {
@@ -104,7 +117,7 @@ export default function ReviewPage({ api, refreshPlans }) {
   }, [api, planId, day, mapRevision, editorVersion]);
   // ============编辑页面草稿或调用已有保存入口 ============
   async function action(name, payload = {}, { quiet = false } = {}) {
-    if (uncertain) return null;
+    if (uncertain || reloadLock.current) return null;
     setActiveIssue(null);
     if (["move_activity", "update_activity", "route_mode", "transport_stops", "update_budget", "acknowledge_purchase", "day_departure", "review_place"].includes(name)) {
       try {
@@ -132,6 +145,18 @@ export default function ReviewPage({ api, refreshPlans }) {
         const { place, ...details } = edit.payload;
         return { ...edit, payload: details };
       }) } : values;
+      const link = editLink.current;
+      if (name === "review_changes" && link?.planVersion === values.plan_version) {
+        const last = body.operations.at(-1);
+        const expected = link.kind === "budget" ? "update_budget" : "update_activity";
+        const sameEditor = last && body.operations.every(edit =>
+          edit.action === expected && edit.payload.activity_id === last.payload.activity_id);
+        if (sameEditor && (!link.activityId || last.payload.activity_id === link.activityId)) {
+          body.operations = [last];
+          body.edit_link = { action_id: link.actionId, conversation_id: link.conversationId };
+        }
+      }
+      if (name === "confirm") body.plan_version = savedVersion.current;
       return api(`${path}/planning/${name}?include_version=true`, { method: "POST", body: JSON.stringify(body) });
     }
     try {
@@ -155,10 +180,13 @@ export default function ReviewPage({ api, refreshPlans }) {
       }
       if (!mounted.current) return data;
       const remainder = name === "review_changes" ? pendingEdits.current.slice(payload.operations.length) : [];
+      editLink.current = null;
+      if (data.undo_card) setUndoCard(data.undo_card);
       failedBatch.current = null;
       applySavedPlan(data, remainder);
       if (!quiet && !remainder.length) setFormDrafts({});
-      setNotice(data.optimization_message || '修改已保存');
+      setNotice(data.undo_unavailable ? "修改已保存。聊天编辑关联已失效，此次无法撤回。" :
+        data.optimization_message || "修改已保存");
       void refreshAfterCommit(refreshPlans, setNotice);
       return data;
     } catch (cause) {
@@ -195,41 +223,67 @@ export default function ReviewPage({ api, refreshPlans }) {
     if (!remaining.length) setEditorVersion(value => value + 1);
   }
 
-  // ============先保存有效编辑，再发起路线助手请求 ============
-  async function assistantTurn(payload, onProgress) {
-    if (uncertain || invalidDraft) throw new Error("请先完成当前编辑");
-    if (queuedSave.current) await queuedSave.current;
-    if (pendingEdits.current.length) {
-      onProgress?.("正在同步页面修改…");
-      const saved = await saveChanges({ quiet: true });
-      if (!saved || pendingEdits.current.length) throw new Error("还有未保存的页面修改，请稍后重试");
+  function startChatEdit(block, conversationId, planVersion) {
+    if (requestBusy.current || pendingEdits.current.length || invalidDraft || uncertain) {
+      setError("请先保存或核实当前修改。");
+      return;
     }
-    if (requestBusy.current) throw new Error("请先完成当前编辑");
+    if (planVersion !== savedVersion.current || plan?.planning?.stage !== "review") {
+      setError("行程已更新，请重新向路线助手发起编辑。");
+      return;
+    }
+    const activityId = plan.itinerary.find(item => item.item_id === block.item_id)?.reference_id;
+    editLink.current = { actionId: block.action_id, kind: block.edit_kind, conversationId, planVersion, activityId };
+    const isBudget = block.edit_kind === "budget";
+    if (!isBudget && block.day) setDay(block.day);
+    setFocusTarget({
+      id: isBudget ? "review-budget" : block.item_id ? `review-${block.item_id}` : "review-today",
+      field: isBudget ? "budget" : block.item_id ? "duration_minutes" : undefined,
+    });
+    setNotice("完成编辑并保存后，可在路线助手中撤回。");
+  }
+
+  // 确认与撤回共享页面写入锁。响应丢失后只允许重试同一份草稿，避免再次提交不同改动。
+  async function submitChatEdit(endpoint, payload) {
+    const path = `/api/plans/${encode(planId)}`;
+    const post = () => api(`${path}/planning/assistant/${endpoint}`, { method: "POST", body: JSON.stringify(payload) });
+    if (payload.decision === "cancel") return post();
+    const retry = endpoint === "draft" && retryDraftId === payload.draft_id;
+    if (requestBusy.current || pendingEdits.current.length || invalidDraft || (uncertain && !retry)) {
+      throw new Error("请先保存或核实当前修改。");
+    }
     requestBusy.current = true;
-    const sentRevision = draftRevision.current;
+    setBusy(true);
+    let committed = false;
     try {
-      const result = await api(`/api/plans/${encode(planId)}/planning/assistant?stream=true`, {
-        method: "POST",
-        onProgress,
-        timeoutMs: 75000,
-        body: JSON.stringify({ ...payload, draft_revision: sentRevision }),
-      });
-      if (mounted.current && result.status === "saved") {
-        applySavedPlan(result, pendingEdits.current);
-        setNotice("行程已更新");
-        void refreshAfterCommit(refreshPlans, setNotice);
-      } else if (mounted.current && result.status === "save_unknown") {
-        setUncertain(true);
-      }
+      const result = await post();
+      if (result.status === "failed") return result;
+      committed = true;
+      const [data, check] = await Promise.all([api(path), api(`${path}/planning/audit`)]);
+      if (!mounted.current) return result;
+      editLink.current = null;
+      setUndoCard(result.undo_card ?? null);
+      setRetryDraftId(null);
+      setFormDrafts({});
+      applySavedPlan({ ...data, audit: check.audit }, []);
+      setUncertain(false);
+      setNotice(endpoint === "undo" ? "已撤回修改" : "助手修改已保存");
+      void refreshAfterCommit(refreshPlans, setNotice);
       return result;
     } catch (cause) {
-      if (mounted.current && payload.action_id && !cause.status) setUncertain(true);
+      if (mounted.current) {
+        const recoverable = committed || cause.uncertain || cause.status >= 500;
+        if (endpoint === "undo" || recoverable || cause.status === 409) setUncertain(true);
+        if (endpoint === "draft") setRetryDraftId(recoverable ? payload.draft_id : null);
+      }
+      if (committed) throw new Error("修改已保存，页面更新失败。可重试确认以核实结果，或重新读取行程。");
       throw cause;
     } finally {
       requestBusy.current = false;
       if (mounted.current) setBusy(false);
     }
   }
+
   // ============保存当前队列中的一批操作 ============
   async function saveChanges({ quiet = false } = {}) {
     if (queuedSave.current) return await queuedSave.current;
@@ -301,10 +355,26 @@ export default function ReviewPage({ api, refreshPlans }) {
 
   // Opening the editor is navigation. Saving a new draft is what replaces the route.
   function editPlaces() { navigate(activitiesUrl); }
+  function reloadPlan() {
+    if (requestBusy.current) return;
+    if ((pendingEdits.current.length || invalidDraft) && !window.confirm("重新读取会放弃尚未保存的修改，是否继续？")) return;
+    // 整段读取期间锁住编辑器，避免新输的草稿被返回的快照清空。
+    reloadLock.current = true;
+    requestBusy.current = true;
+    setBusy(true);
+    setRevision(value => value + 1);
+  }
+  // Only a verified save receipt refreshes data; the Agent cannot navigate the page.
+  function applyChatCommit(receipt) {
+    if (!mounted.current || receipt.plan_version === savedVersion.current) return;
+    if (pendingEdits.current.length || invalidDraft) throw new Error("行程已保存，请先处理页面上的未保存修改后重新读取。");
+    reloadPlan();
+  }
   const issues = (audit?.issues || []).map((issue, index) => ({ ...auditDestination(issue, plan), message: issue.message, index }));
   const isOnRoute = issue => issue.day >= 1 && issue.day <= days;
   function issueHints(matches) {
-    return issues.filter(matches).map(issue => <p className="review-issue-hint" key={issue.index}>{issue.message}</p>);
+    return issues.filter(matches).map(issue => <p className="review-issue-hint" key={issue.index}
+      id={`review-issue-${issue.index}`} tabIndex={-1}>{issue.message}</p>);
   }
   function issueAt(id) {
     return activeIssue?.id === id && <p className="review-issue-hint">{activeIssue.message}</p>;
@@ -388,6 +458,13 @@ export default function ReviewPage({ api, refreshPlans }) {
       {item.place?.image_cache_key && <details className="review-place-map"><summary>查看地点地图</summary><img src={apiUrl(`/api/maps/images/${item.place.image_cache_key}`)} alt={`${item.title}的位置地图`} loading="lazy" /></details>}
       {movable && <div className="review-card-controls">{isPending ? <button disabled={busy || uncertain} onClick={() => move(item.item_id, day)}>加入第 {day} 天</button> : <>
         <button disabled={busy || uncertain} onClick={() => move(item.item_id, null)}>移至暂存区</button>
+        {!item.anchor_role && !state.purchases?.some(record => record.reference_id === item.reference_id) &&
+          <button type="button" disabled={uncertain || edits.length > 0 || invalidDraft} onClick={() => {
+            if (requestBusy.current || pendingEdits.current.length || !window.confirm(`从行程中删除「${item.title}」？`)) return;
+            void action("review_changes", {
+              plan_version: savedVersion.current, operations: [{ action: "remove_activity", payload: { item_id: item.item_id } }],
+            });
+          }}>删除地点</button>}
         <select aria-label={`移动${item.title}至其他日期`} value="" disabled={busy || uncertain} onChange={(e) => { if (e.target.value) move(item.item_id, Number(e.target.value)); }}><option value="">移动到其他天…</option>{Array.from({ length: days }, (_, n) => n + 1).filter((n) => n !== day).map((n) => <option key={n} value={n}>第 {n} 天</option>)}</select>
         {items.filter((x) => isMovableStop(x)).findIndex((x) => x.item_id === item.item_id) > 0 && <button disabled={busy || uncertain} onClick={() => { const visits = items.filter((x) => isMovableStop(x)); move(item.item_id, day, visits[visits.findIndex((x) => x.item_id === item.item_id) - 1].item_id); }}>上移</button>}
       </>}</div>}
@@ -397,6 +474,7 @@ export default function ReviewPage({ api, refreshPlans }) {
     </article>;
   }
   return <div className="guided-page review-page" aria-busy={busy} onChangeCapture={event => {
+    if (reloadLock.current) return;
     const form = event.target.closest('form');
     if (form?.dataset.reviewForm) {
       const values = Object.fromEntries(new FormData(form));
@@ -429,7 +507,10 @@ export default function ReviewPage({ api, refreshPlans }) {
       <button type="button" className="active" aria-current="step">3 审核路线</button>
     </nav>
     <p role="status" className="guided-note">每日路线已生成，可调整地点顺序并核对费用。</p>
-    <ReviewAssistant key={planId} planId={planId} editable={editable} disabled={busy || uncertain || invalidDraft} onTurn={assistantTurn} />
+    <ReviewAssistant key={planId} api={api} planId={planId} planVersion={savedVersion.current} destination={plan.destination} day={day} undoCard={undoCard}
+      disabled={busy || uncertain || edits.length > 0 || invalidDraft || !editable} retryDraftId={retryDraftId}
+      onEdit={startChatEdit} onUndo={payload => submitChatEdit("undo", payload)}
+      onDraft={payload => submitChatEdit("draft", payload)} onCommit={applyChatCommit} />
     {issueHints(issue => !isOnRoute(issue) && issue.kind !== "pending" && (issue.kind !== "purchase" || !editable))}
     {editable && <div className="guided-actions" role="status"><button id="review-save" className="primary-button" disabled={busy || uncertain || !edits.length} onClick={() => saveChanges()}>立即保存</button><span>{edits.length || invalidDraft ? "有效修改会自动保存。" : "所有修改已保存"}</span></div>}
     {error && <p className="guided-error" role="alert">{error}</p>}
@@ -437,17 +518,14 @@ export default function ReviewPage({ api, refreshPlans }) {
     {Object.entries(state.lodging_search_errors || {}).map(([area, reason]) => <p key={area} className="guided-note" role="status">{area}住宿查询失败：{reason}</p>)}
     {notice && <p role="status">{notice}{notice.includes('列表') && <button onClick={() => refreshAfterCommit(refreshPlans, setNotice)}>刷新列表</button>}</p>}
     <BusyStatus task={busy ? '正在保存、计算路线与更新审核' : ''} />
-    {(uncertain || !audit) && <div id="review-reload" className="guided-error"><p>请重新读取已保存的行程。</p><button onClick={() => {
-      if ((edits.length || invalidDraft) && !window.confirm("重新读取会放弃尚未保存的修改，是否继续？")) return;
-      setRevision(x => x + 1);
-    }}>重新读取并核实</button></div>}
+    {(uncertain || !audit) && <div id="review-reload" className="guided-error"><p>请重新读取已保存的行程。</p><button onClick={reloadPlan}>重新读取并核实</button></div>}
     {legacy && <p className="guided-error">这是旧规则生成的行程，可能包含重复地点或旧分类。重新生成将按最新规则整理；旧版自动未安排记录不会作为手动暂存保留。</p>}
     <div className="review-day-toolbar">
       <nav className="review-day-nav" aria-label="选择行程日期">{Array.from({ length: days }, (_, n) => n + 1).map((n) => {
         const count = issues.filter(issue => issue.day === n).length;
         return <button key={n} aria-pressed={day === n} onClick={() => setDay(n)}>第 {n} 天{count > 0 && <small> · {count} 条提示</small>}</button>;
       })}</nav>
-      <details className="review-costs">
+      <details id="review-costs" className="review-costs">
         <summary><Wallet size={17} aria-hidden="true" />预计费用 {costs && <strong>¥{costs.estimated_total}</strong>}</summary>
         <div className="review-cost-popover">
           {issueAt('review-budget')}
@@ -500,7 +578,15 @@ export default function ReviewPage({ api, refreshPlans }) {
           <span>重排只调整当天地点顺序，保留固定时间和饭点约束。</span>
         </div>
         <div id="review-replan-tools" className="guided-actions"><button disabled={busy || uncertain} onClick={editPlaces}>补充攻略地点或住宿</button><button disabled={busy || uncertain || invalidDraft || edits.length > 0} onClick={() => navigate(activitiesUrl)}>按攻略重新匹配并生成</button><button disabled={busy || uncertain} onClick={async () => { if (await action('candidates')) navigate(`/plans/${encode(planId)}/planning`); }}>重新比较交通</button></div>
-        {(state.purchases || []).filter(record => issues.some(issue => issue.kind === 'purchase' && issue.id === record.reference_id)).map(record => <div key={record.reference_id} className="guided-issues"><p>{record.label} 已支付 {record.actual_total} 元，当前已不在行程中。可确认保留该笔支出，此操作不办理退票或退款。</p><button disabled={busy || uncertain} onClick={() => action('acknowledge_purchase', { reference_id: record.reference_id })}>确认变更并保留支出</button><button disabled={busy || uncertain} onClick={editPlaces}>返回重新选择</button></div>)}
+        {issues.filter(issue => issue.kind === "purchase").map(issue => {
+          const record = (state.purchases || []).find(purchase => purchase.reference_id === issue.id);
+          if (!record) return null;
+          return <div key={issue.index} id={`review-issue-${issue.index}`} className="guided-issues">
+            <p>{record.label} 已支付 {record.actual_total} 元，当前已不在行程中。可确认保留该笔支出，此操作不办理退票或退款。</p>
+            <button disabled={busy || uncertain} onClick={() => action("acknowledge_purchase", { reference_id: record.reference_id })}>确认变更并保留支出</button>
+            <button disabled={busy || uncertain} onClick={editPlaces}>返回重新选择</button>
+          </div>;
+        })}
       </>}
       <div className="guided-actions guided-primary-actions">{editable
         ? <button className="primary-button" disabled={busy} onClick={confirmItinerary}>确认并生成行程单</button>

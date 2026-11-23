@@ -126,19 +126,34 @@ def commit_result(plan_id, job_id, original, result, *, needs_input=None):
         cur.execute("DELETE FROM planning_job_checkpoints WHERE plan_id=%s", (plan_id,))
 
 
-def save_review_changes(plan_id, original, result, *, checkpoint_id=None, response=None):
-    """保存审核结果，续跑写入同时完成断点，避免重复提交。"""
+def write_review_changes(cursor, plan_id: str, result: dict, *, budget_only: bool = False) -> None:
+    """Write the shared review columns while the caller holds the plan row lock."""
     from service.travel.planning import itinerary_for_storage
 
+    columns, values = "budget=%s", (result["budget"],)
+    if not budget_only:
+        columns = "itinerary=%s,routes=%s,planning=%s,budget=%s"
+        values = (json.dumps(itinerary_for_storage(result), ensure_ascii=False),
+                  json.dumps(compact_routes(result["routes"]), ensure_ascii=False),
+                  json.dumps(result["planning"], ensure_ascii=False), *values)
+    cursor.execute(f"UPDATE travel_plans SET {columns},"
+                   "updated_at=GREATEST(UTC_TIMESTAMP(),updated_at + INTERVAL 1 SECOND) WHERE plan_id=%s",
+                   (*values, plan_id))
+
+
+def save_review_changes(plan_id, original, result, *, budget_only: bool = False, skip_unchanged: bool = False,
+                        checkpoint_id=None, response=None):
+    """保存审核结果，续跑写入同时完成断点，避免重复提交。"""
     with transaction() as conn, conn.cursor() as cur:
         cur.execute('SELECT * FROM travel_plans WHERE plan_id=%s FOR UPDATE', (plan_id,))
         row = cur.fetchone()
-        if not row or fingerprint(row_to_plan(row)) != fingerprint(original):
+        current = row_to_plan(row) if row else None
+        if current is None or fingerprint(current) != fingerprint(original):
             raise PlanConflict('行程已在其他页面修改，请重新读取后保存')
-        cur.execute('UPDATE travel_plans SET itinerary=%s,routes=%s,planning=%s,budget=%s,updated_at=UTC_TIMESTAMP() WHERE plan_id=%s',
-                    (json.dumps(itinerary_for_storage(result), ensure_ascii=False),
-                     json.dumps(compact_routes(result['routes']), ensure_ascii=False),
-                     json.dumps(result['planning'], ensure_ascii=False), result['budget'], plan_id))
+        if checkpoint_id is None and (budget_only and current["budget"] == result["budget"]
+                                      or skip_unchanged and current == result):
+            return
+        write_review_changes(cur, plan_id, result, budget_only=budget_only)
         if checkpoint_id is not None:
             cur.execute("SELECT * FROM travel_plans WHERE plan_id=%s", (plan_id,))
             saved = row_to_plan(cur.fetchone())

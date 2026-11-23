@@ -15,7 +15,7 @@ from service.travel.planning import (
     complete_review_lodging,
     remove_review_activity,
     MOVABLE_CATEGORIES,
-    _positive_money,
+    validate_budget,
 )
 from service.travel.map_planning import resolve_activity_place
 from agent.planning.schemas.state import PlanningState
@@ -43,6 +43,17 @@ def coordinator(state: PlanningState) -> dict:
                     departures.setdefault(str(item["day"]), item["time_of_day"])
             plan = {**plan, "planning": {**plan["planning"], "day_departures": departures}}
         original_items = {x['item_id']: x for x in plan.get('itinerary', []) + plan.get('planning', {}).get('unscheduled_items', [])}
+        # 固定要求只来自已有日程。保留请求伴随操作进入共享排程，时刻由基线读取。
+        keep_times = payload.get("keep_times", [])
+        if not isinstance(keep_times, list) or len(keep_times) > 24:
+            raise ValueError("指定保留的行程时刻格式无效")
+        for item_id in keep_times:
+            item = original_items.get(item_id) if isinstance(item_id, str) else None
+            if not item or not item.get("time_of_day") or item.get("day_offset") or item.get("manual_pending"):
+                raise ValueError("请选择当天已有且有确定时刻的行程项")
+            if item["category"] != "intercity_transport":
+                item["requested_time"] = item["time_of_day"]
+
         def current_id(item_id):
             if not isinstance(item_id, str):
                 raise ValueError('修改引用了无效地点')
@@ -117,10 +128,7 @@ def coordinator(state: PlanningState) -> dict:
             raise ValueError("Confirm the itinerary before recording purchases")
         plan = record_purchase(plan, payload)
     elif action == "update_budget":
-        amount = _positive_money(payload.get("budget"), "总预算")
-        if abs(amount * 100 - round(amount * 100)) > 1e-7:
-            raise ValueError("总预算最多保留两位小数")
-        plan["budget"] = amount
+        plan["budget"] = validate_budget(payload.get("budget"))
     elif action == "acknowledge_purchase":
         if plan.get("planning", {}).get("stage") != "review":
             raise ValueError("请在路线审核时确认已购项目变更")

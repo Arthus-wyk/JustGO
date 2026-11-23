@@ -15,6 +15,8 @@ const server = createServer(async (req, res) => {
   } catch { res.writeHead(404); res.end(); }
 });
 await new Promise(done => server.listen(4177, '127.0.0.1', done));
+let releaseRetryReply;
+const retryReplyReady = new Promise(resolve => { releaseRetryReply = resolve; });
 let browser;
 try {
   browser = await chromium.launch({ headless: true, channel: 'msedge' });
@@ -25,6 +27,10 @@ try {
   let plan;
   let listFails = false;
   let chatFails = true;
+  let assistantSends = 0;
+  let planVersion = 'v1';
+  let draftConfirmations = 0;
+  const placeRef = `pl_${'a'.repeat(32)}`;
   let audit = { issues: [] };
   let lastPayload;
   let creates = 0;
@@ -45,6 +51,59 @@ try {
       return reply({ messages: [] });
     }
     if (path.endsWith('/planning/audit')) return reply({ audit });
+    if (path.endsWith('/planning/assistant/undo')) return reply({ cards: [] });
+    if (path.endsWith('/planning/assistant/draft')) {
+      const payload = request.postDataJSON();
+      assert.equal(payload.draft_id, 'ready-draft');
+      assert.equal(payload.plan_version, 'v2');
+      assert.equal(payload.decision, 'confirm');
+      draftConfirmations += 1;
+      if (draftConfirmations === 1) {
+        plan.budget = 1800;
+        planVersion = 'v3';
+        return route.abort('failed');
+      }
+      return reply({ status: 'done', message: '已保存路线助手草稿', plan_version: planVersion });
+    }
+    if (path.endsWith('/planning/assistant')) {
+      assistantSends += 1;
+      if (assistantSends === 2 || assistantSends === 3) assert.equal(request.postDataJSON().resume_run_id, 'run-1');
+      if (assistantSends === 3) return route.fulfill({ status: 200, contentType: 'application/x-ndjson',
+        headers: { 'Access-Control-Allow-Origin': '*' }, body: `${JSON.stringify({ type: 'result',
+          data: { status: 'failed', message: '路线助手暂不可用', plan_version: 'v1' } })}\n` });
+      if (assistantSends === 4) {
+        assert.equal(request.postDataJSON().resume_run_id, undefined);
+        await retryReplyReady;
+        return reply({ status: 'done', message: '这段车程约 20 分钟。', plan_version: 'v1' });
+      }
+      if (assistantSends === 5) return reply({
+        status: 'clarify', run_id: 'run-draft', plan_version: planVersion, message: '请选择候选地点',
+        blocks: [
+          { kind: 'candidates', city: '杭州', selectable: true, candidates: [{ place_id: placeRef, name: '候选西湖', walk_minutes: null }] },
+          { kind: 'preview', draft_id: 'pending-draft', can_confirm: false, changes: [{ label: '预算', before: 3000, after: 1800 }] },
+        ],
+      });
+      if (assistantSends === 6) {
+        assert.equal(request.postDataJSON().resume_run_id, 'run-draft');
+        assert.equal(request.postDataJSON().selected_place_id, placeRef);
+        return reply({ status: 'preview', run_id: 'run-draft', plan_version: planVersion, message: '已生成草稿',
+          blocks: [{ kind: 'preview', draft_id: 'ready-draft', changes: [{ label: '预算', before: 3000, after: 1800 }] }] });
+      }
+      if (assistantSends === 7) return reply({
+        status: 'clarify', run_id: 'run-question', plan_version: planVersion, message: '请选择要调整的餐厅',
+        blocks: [{ kind: 'question', question_id: 'a'.repeat(32), title: '你想调整哪一家餐厅？', multiple: false,
+          recommended_ids: ['first'], options: [{ id: 'first', label: '第1天 · 前门店', description: '原安排17:30' },
+            { id: 'second', label: '第2天 · 故宫店' }] }],
+      });
+      if (assistantSends === 8) {
+        assert.equal(request.postDataJSON().resume_run_id, 'run-question');
+        assert.deepEqual(request.postDataJSON().answer, { question_id: 'a'.repeat(32), option_ids: ['second'] });
+        assert.match(request.postDataJSON().text, /保留用餐时长/);
+        return reply({ status: 'done', plan_version: planVersion, message: '已选择第2天的故宫店', blocks: [] });
+      }
+      return reply({ status: 'clarify', run_id: 'run-1', plan_version: 'v1',
+        message: assistantSends === 1 ? '你想查看哪一天？' : '第一天从西湖出发。你想查看哪段车程？' });
+    }
     if (path.endsWith('/planning/map')) return reply({ message: '地图服务暂时不可用' }, 502);
     if (path.startsWith('/api/maps/place-photos/')) {
       if (path.endsWith('/poi')) return reply({ detail: 'Place photo not found' }, 404);
@@ -53,11 +112,12 @@ try {
     if (path.endsWith('/places/search')) return reply({ places: [place] });
     if (path === '/api/plans/slow') { await new Promise(done => setTimeout(done, 500)); return reply({ plan: { ...plan, plan_id: 'slow', destination: '慢目的地' } }); }
     if (path === '/api/plans/fast') return reply({ plan: { ...plan, plan_id: 'fast', destination: '快目的地' } });
-    if (request.method() === 'GET' && /^\/api\/plans\//.test(path)) return reply({ plan, plan_version: 'v1' });
+    if (request.method() === 'GET' && /^\/api\/plans\//.test(path)) return reply({ plan, plan_version: planVersion });
     if (request.method() === 'POST') {
       lastPayload = request.postDataJSON();
       if (path.endsWith('/optimize_routes')) {
-        return reply({ plan, audit, plan_version: 'v2', optimization_message: '已重排路线和时间。' });
+        planVersion = 'v2';
+        return reply({ plan, audit, plan_version: planVersion, optimization_message: '已重排路线和时间。' });
       }
       for (const item of plan.planning.activities) {
         item.choice = lastPayload.choices?.[item.id] ?? item.choice;
@@ -90,10 +150,76 @@ try {
   await page.locator('#review-no-photo .place-photo-placeholder').getByText('具体位置').waitFor();
   await page.waitForFunction(() => document.querySelector('#review-with-photo img.place-photo')?.naturalWidth > 0);
   assert.equal(await page.locator('#review-with-photo time').textContent(), '11:00');
+  await page.getByRole('button', { name: '路线助手', exact: true }).click();
+  const assistant = page.getByRole('region', { name: '路线助手' });
+  const composer = assistant.getByRole('textbox', { name: '输入路线问题' });
+  await assistant.getByRole('button', { name: '查看当天路线' }).click();
+  assert.equal(await composer.inputValue(), '帮我看看第 1 天的路线。');
+  assert.equal(await composer.evaluate(element => element === document.activeElement), true);
+  await assistant.getByRole('button', { name: '发送', exact: true }).click();
+  await assistant.getByText('你想查看哪一天？', { exact: true }).waitFor();
+  await composer.fill('第一天');
+  await assistant.getByRole('button', { name: '发送', exact: true }).click();
+  await assistant.getByText('第一天从西湖出发。你想查看哪段车程？', { exact: true }).waitFor();
+  assert.equal(await assistant.getByText('你想查看哪一天？', { exact: true }).isVisible(), true);
+  await composer.fill('车程有多久？');
+  await assistant.getByRole('button', { name: '发送', exact: true }).click();
+  await assistant.getByRole('alert').getByText('路线助手暂不可用').waitFor();
+  assert.equal(await composer.inputValue(), '车程有多久？');
+  await page.setViewportSize({ width: 360, height: 800 });
+  assert.equal(await assistant.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+  await assistant.getByRole('button', { name: '关闭聊天' }).click();
+  const launcher = page.getByRole('button', { name: '路线助手', exact: true });
+  assert.equal(await launcher.evaluate(element => element === document.activeElement), true);
+  await launcher.click();
+  assert.equal(await composer.inputValue(), '车程有多久？');
+  await assistant.getByRole('button', { name: '发送', exact: true }).click();
+  await assistant.getByText('正在处理你的请求…').waitFor();
+  await assistant.getByRole('button', { name: '关闭聊天' }).click();
+  await launcher.click();
+  await assistant.getByText('正在处理你的请求…').waitFor();
+  releaseRetryReply();
+  await assistant.getByText('这段车程约 20 分钟。', { exact: true }).waitFor();
+  await assistant.getByRole('button', { name: '关闭聊天' }).click();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  console.log('PASS route assistant prompts, conversation, retry draft and mobile layout');
   await page.getByRole('button', { name: '按高德耗时重排行程' }).click();
   await page.getByText('已重排路线和时间。').waitFor();
   assert.equal(lastPayload.plan_version, 'v1');
   console.log('PASS missing photo fallback, real photo display and reorder request');
+
+  await launcher.click();
+  await composer.fill('查询候选并调整预算');
+  await assistant.getByRole('button', { name: '发送', exact: true }).click();
+  await assistant.getByText('请选择候选地点').waitFor();
+  const confirmDraft = assistant.getByRole('button', { name: '确认保存', exact: true });
+  assert.equal(await confirmDraft.count(), 0);
+  assert.equal(plan.budget, 3000);
+  await assistant.getByRole('radio', { name: '候选西湖' }).check();
+  assert.equal(assistantSends, 5, 'selecting an option waits for Continue');
+  await assistant.getByRole('button', { name: '继续', exact: true }).click();
+  await confirmDraft.click();
+  await assistant.getByRole('alert').getByText(/操作结果待核实/).waitFor();
+  await confirmDraft.click();
+  await assistant.getByText('已保存路线助手草稿').waitFor();
+  const budgetDetails = page.locator('#review-costs');
+  await budgetDetails.locator('summary').click();
+  assert.equal(await budgetDetails.getByRole('spinbutton', { name: '调整总预算（元）' }).inputValue(), '1800');
+  assert.equal(draftConfirmations, 2);
+  console.log('PASS candidate selection, draft guard and retry after unknown commit result');
+
+  await composer.fill('调整餐厅顺序');
+  await assistant.getByRole('button', { name: '发送', exact: true }).click();
+  const question = assistant.getByRole('region', { name: '待回答的问题' });
+  assert.equal(await question.getByRole('radio', { name: /第1天/ }).isChecked(), true);
+  await question.getByRole('radio', { name: '第2天 · 故宫店' }).check();
+  await composer.fill('保留用餐时长');
+  await page.screenshot({ path: resolve(root, 'ux-assistant-question.png'), fullPage: false });
+  assert.equal(assistantSends, 7, 'question choice alone does not send');
+  await question.getByRole('button', { name: '继续', exact: true }).click();
+  await assistant.getByText('已选择第2天的故宫店', { exact: true }).waitFor();
+  assert.equal(await question.count(), 0);
+  console.log('PASS composer question, selected answer and free-text supplement');
 
   plan = makePlan();
   await page.goto('http://127.0.0.1:4177/plans/ux/planning');
@@ -168,18 +294,6 @@ try {
   console.log('PASS unconfirmed transport selection is not silently discarded');
 
   listFails = false;
-  page.once('dialog', dialog => dialog.accept());
-  await page.goto('http://127.0.0.1:4177/conversations/chat');
-  const composer = page.locator('.composer textarea');
-  await composer.fill('失败时应保留的旅行需求');
-  await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByRole('button', { name: '重试发送原文' }).waitFor();
-  assert.equal(await composer.inputValue(), '失败时应保留的旅行需求');
-  chatFails = false;
-  await page.getByRole('button', { name: '重试发送原文' }).click();
-  await page.locator('.message.user').waitFor();
-  console.log('PASS chat input retention and retry');
-
   await page.goto('http://127.0.0.1:4177/plans/new');
   for (const [label, value] of [['目的地', '杭州'], ['出发城市', '上海'], ['出发日期', '2026-11-01'], ['总预算', '3000']]) await page.getByLabel(label, { exact: true }).fill(value);
   listFails = true;
@@ -207,6 +321,7 @@ try {
   assert.deepEqual(errors, []);
   console.log('PASS draft creation independent of secondary failure; no browser runtime errors');
 } finally {
+  releaseRetryReply();
   await browser?.close();
   await new Promise(done => server.close(done));
 }

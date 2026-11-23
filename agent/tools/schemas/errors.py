@@ -32,6 +32,6 @@ class ToolNotFoundError(LookupError):
 class ToolRejected(Exception):
     """A known tool rejection whose message is safe to return to the caller."""
 
-    def __init__(self, code: ErrorCode, message: str):
+    def __init__(self, code: ErrorCode, message: str, *, details: dict[str, Any] | None = None):
         super().__init__(message)
-        self.error = ToolError(code=code, message=message)
+        self.error = ToolError(code=code, message=message, details=details or {})

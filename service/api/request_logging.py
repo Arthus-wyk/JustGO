@@ -1,4 +1,5 @@
 """ASGI observation without consuming or replacing request/response streams."""
+import re
 from asyncio import to_thread
 from time import perf_counter
 from uuid import uuid4
@@ -44,8 +45,12 @@ class RequestLoggingMiddleware:
                 context.reset(token)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        is_review = bool(re.fullmatch(r"/api/plans/[^/]+/planning/(?:assistant(?:/(?:undo|draft|cancel))?|review_changes)/?", scope["path"]))
+        capture_body = self.capture_body and not is_review
         details = {"call_id": uuid4().hex, "direction": "inbound", "method": scope["method"],
-                   "path": scope["path"], "query": scope.get("query_string", b"").decode("latin-1")}
+                   "path": scope["path"]}
+        if not is_review:
+            details["query"] = scope.get("query_string", b"").decode("latin-1")
         token = context.set({**context.get(), "request_id": details["call_id"]})
         started = perf_counter()
         request_body, response_body = bytearray(), bytearray()
@@ -57,7 +62,7 @@ class RequestLoggingMiddleware:
 
         def body_fields(body, size):
             fields = {"body_bytes": size}
-            if self.capture_body:
+            if capture_body:
                 fields.update(body=body_value(bytes(body)) if size == len(body) else None,
                               body_truncated=size > len(body))
             return fields
@@ -68,7 +73,7 @@ class RequestLoggingMiddleware:
             if message["type"] == "http.request":
                 chunk = message.get("body", b"")
                 request_bytes += len(chunk)
-                if self.capture_body and request_bytes <= 16_384:
+                if capture_body and request_bytes <= 16_384:
                     request_body.extend(chunk)
                 request_logged = not message.get("more_body", False)
             return message
@@ -81,7 +86,7 @@ class RequestLoggingMiddleware:
             elif message["type"] == "http.response.body":
                 chunk = message.get("body", b"")
                 response_bytes += len(chunk)
-                if self.capture_body and response_bytes <= 16_384:
+                if capture_body and response_bytes <= 16_384:
                     response_body.extend(chunk)
                 response_complete = not message.get("more_body", False)
             await send(message)
@@ -89,7 +94,10 @@ class RequestLoggingMiddleware:
         try:
             await self.app(scope, observed_receive, observed_send)
         except BaseException as exc:
-            await to_thread(log_error, exc, **details)
+            if is_review:
+                await to_thread(write_event, "errors", {**details, "error_type": type(exc).__name__})
+            else:
+                await to_thread(log_error, exc, **details)
             raise
         finally:
             elapsed = round((perf_counter() - started) * 1000, 2)
@@ -98,9 +106,9 @@ class RequestLoggingMiddleware:
                 size = request_bytes
                 if not request_logged and headers.get("content-length", "").isdigit():
                     size = int(headers["content-length"])
-                write_event("api.requests", {**details, "headers": headers, **body_fields(request_body, size),
+                write_event("api.requests", {**details, **({} if is_review else {"headers": headers}), **body_fields(request_body, size),
                                               "body_complete": request_logged or not size and scope["method"] in {"GET", "HEAD", "OPTIONS"}})
-                result = {**details, "status": status, "headers": response_headers,
+                result = {**details, "status": status, **({} if is_review else {"headers": response_headers}),
                           **body_fields(response_body, response_bytes), "complete": response_complete,
                           "duration_ms": elapsed}
                 write_event("api.responses", result)

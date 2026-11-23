@@ -49,8 +49,9 @@ def record_event(event_type, payload):
 
 
 class RunTrace:
-    def __init__(self, transcript):
+    def __init__(self, transcript, metadata=None):
         self.transcript = transcript
+        self.metadata = metadata or {}
         self.run_id = uuid.uuid4().hex
         self.started = perf_counter()
         self.status = "interrupted"
@@ -58,7 +59,7 @@ class RunTrace:
 
     def record(self, event_type, payload):
         try:
-            self.transcript.record(event_type, payload)
+            self.transcript.record(event_type, {**self.metadata, **payload})
         except OSError:
             # 诊断磁盘失败不能把已经执行的旅行操作变成可重试失败。
             logger.exception("Unable to write runtime diagnostic log")
@@ -68,12 +69,12 @@ class RunTrace:
 
 
 @contextmanager
-def trace_run(transcript, *, model, text):
+def trace_run(transcript, *, model, text, metadata=None):
     parent = current_run.get()
     if parent is not None or transcript is None:
         yield parent
         return
-    run = RunTrace(transcript)
+    run = RunTrace(transcript, metadata)
     token = current_run.set(run)
     run.record("run_start", {"model": model, "input": text})
     try:

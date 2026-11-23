@@ -4,11 +4,13 @@ import json
 import logging
 import traceback
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from threading import RLock
 from time import perf_counter
+from typing import Callable
 from uuid import uuid4
 
 import httpx
@@ -18,6 +20,15 @@ from service.utils.runtime_log import current_run, redact
 
 LOG_DIR = Path(__file__).resolve().parents[2] / "logs"
 context = ContextVar("request_log_context", default={})
+
+
+@dataclass(frozen=True)
+class ModelWirePolicy:
+    before_send: Callable[[], None]
+    metadata: dict
+
+
+model_wire_policy: ContextVar[ModelWirePolicy | None] = ContextVar("model_wire_policy", default=None)
 _handlers = {}
 _lock = RLock()
 
@@ -44,7 +55,10 @@ def write_event(kind, data):
         return value
     try:
         run = current_run.get()
-        record = {"timestamp": datetime.now(timezone.utc).isoformat(), **context.get(),
+        fields = context.get()
+        if model_wire_policy.get() is not None:
+            fields = {key: fields[key] for key in ("request_id",) if key in fields}
+        record = {"timestamp": datetime.now(timezone.utc).isoformat(), **fields,
                   "run_id": run.run_id if run else None, **data}
         body = json.dumps(readable(redact(to_jsonable(record))), ensure_ascii=False, indent=2)
         with _lock:
@@ -97,6 +111,9 @@ class LoggedTransport(httpx.AsyncBaseTransport):
         self.transport = transport
 
     async def handle_async_request(self, request):
+        policy = model_wire_policy.get()
+        if policy is not None:
+            return await self._metadata_request(request, policy)
         details = {"call_id": uuid4().hex, "method": request.method, "url": str(request.url)}
         started = perf_counter()
         write_event("model.requests", {**details, "headers": redact(dict(request.headers)),
@@ -110,6 +127,21 @@ class LoggedTransport(httpx.AsyncBaseTransport):
         if response.is_stream_consumed:
             response.stream.body.extend(response.content)
             response.stream.finish(True)
+        return response
+
+    async def _metadata_request(self, request, policy: ModelWirePolicy):
+        policy.before_send()
+        details = {"call_id": uuid4().hex, **policy.metadata, "method": request.method}
+        started = perf_counter()
+        write_event("model.requests", details)
+        try:
+            response = await self.transport.handle_async_request(request)
+        except BaseException as exc:
+            write_event("model.responses", {**details, "error_type": type(exc).__name__,
+                                            "duration_ms": (perf_counter() - started) * 1000})
+            raise
+        write_event("model.responses", {**details, "status": response.status_code,
+                                        "duration_ms": (perf_counter() - started) * 1000})
         return response
 
     async def aclose(self):

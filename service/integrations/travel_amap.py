@@ -8,9 +8,10 @@ import math
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
-from typing import Any
+from typing import Any, Callable
 from datetime import datetime, timedelta, timezone
 from random import uniform
 from threading import Lock
@@ -22,6 +23,12 @@ from service.config import AMAP_API_KEY, AMAP_TIMEOUT_SECONDS
 from service.storage.travel_db import read_map_cache, write_map_cache
 
 logger = logging.getLogger(__name__)
+review_map_reserve: ContextVar[Callable[[], float] | None] = ContextVar("review_map_reserve", default=None)
+
+
+class _NoMapRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def cache_key(path: str, params: dict) -> str:
@@ -142,25 +149,40 @@ def request_amap(path: str, params: dict, image: bool = False, *, keep_cached: b
         raise RuntimeError("Set AMAP_API_KEY in .env before using Amap tools.")
     _wait_for_amap(path)
     url = "https://restapi.amap.com" + path + "?" + urllib.parse.urlencode({**params, "key": AMAP_API_KEY})
+    reserve = review_map_reserve.get()
     details = {"call_id": uuid4().hex, "method": "GET", "url": "https://restapi.amap.com" + path,
-               "direction": "outbound", "params": params}
+               "direction": "outbound"}
+    if reserve is None:
+        details["params"] = params
+
+    def report_error(exc, **fields):
+        if reserve is None:
+            log_error(exc, **details, **fields)
+        else:
+            write_event("errors", {**details, "error_type": type(exc).__name__})
+
+    opener = urllib.request.build_opener(_NoMapRedirect()).open if reserve is not None else urllib.request.urlopen
     started = perf_counter()
     write_event("api.requests", details)
+    timeout = min(AMAP_TIMEOUT_SECONDS, reserve()) if reserve is not None else AMAP_TIMEOUT_SECONDS
     try:
-        with urllib.request.urlopen(url, timeout=AMAP_TIMEOUT_SECONDS) as response:
+        with opener(url, timeout=timeout) as response:
             body = response.read()
             mime = response.headers.get_content_type()
-            write_event("api.responses", {**details, "status": getattr(response, "status", 200),
-                        "headers": dict(response.headers), "body": body_value(body),
+            payload_log = {} if reserve is not None else {"headers": dict(response.headers), "body": body_value(body)}
+            write_event("api.responses", {**details, **payload_log, "status": getattr(response, "status", 200),
                         "duration_ms": round((perf_counter() - started) * 1000, 2)})
     except urllib.error.HTTPError as exc:
-        result = {**details, "status": exc.code, "body": body_value(exc.read()),
+        payload_log = {} if reserve is not None else {"body": body_value(exc.read())}
+        result = {**details, **payload_log, "status": exc.code,
                   "duration_ms": round((perf_counter() - started) * 1000, 2)}
         write_event("api.responses", result)
-        log_error(exc, **result)
+        report_error(exc, **payload_log, status=exc.code, duration_ms=result["duration_ms"])
+        if reserve is not None:
+            exc.close()
         raise AmapHttpError(exc.code, exc.headers.get("Retry-After") if exc.headers else None) from None
     except Exception as exc:
-        log_error(exc, **details)
+        report_error(exc)
         if isinstance(exc, urllib.error.URLError):
             raise RuntimeError("Amap network request failed") from None
         raise
@@ -171,15 +193,15 @@ def request_amap(path: str, params: dict, image: bool = False, *, keep_cached: b
     try:
         data = json.loads(body)
     except ValueError as exc:
-        log_error(exc, **details)
+        report_error(exc)
         raise
     if str(data.get("status")) != "1":
-        if path == "/v3/staticmap":
+        if path == "/v3/staticmap" and reserve is None:
             logger.error("Amap static map failed: infocode=%s info=%s params=%s url_length=%d",
                          data.get("infocode"), data.get("info"), params, len(url))
         error = AmapRequestError(data.get("infocode"), data.get("info", "Request failed"))
         _record_amap_limit(path, error)
-        log_error(error, **details, body=data)
+        report_error(error, body=data)
         raise error
     if image:
         raise RuntimeError("Amap did not return a map image")
@@ -221,6 +243,11 @@ def geocode(address: str, city: str = "") -> list[dict]:
     if city:
         params["city"] = city
     return request_amap("/v3/geocode/geo", params).get("geocodes", [])
+
+
+def reverse_address_component(location: str) -> dict:
+    """Read the administrative area for a verified GCJ-02 coordinate."""
+    return request_amap("/v3/geocode/regeo", {"location": location}).get("regeocode", {}).get("addressComponent", {})
 
 
 def resolve_location(value: str) -> dict:
@@ -284,6 +311,7 @@ def place_summary(place: dict) -> dict:
     return {"place_id": place.get("id"), "name": place.get("name"),
             "address": "".join(str(place.get(key) or "") for key in ("pname", "cityname", "adname", "address")) or place.get("name"),
             "latitude": float(lat), "longitude": float(lon), "coordinate_system": "GCJ-02",
+            "cityname": place.get("cityname"), "province": place.get("pname"),
             "citycode": place.get("citycode"), "adcode": place.get("adcode"),
             "rating": float(rating) if rating and rating != "[]" else None,
             "cost_per_person": per_person,
@@ -323,7 +351,7 @@ def compute_route(payload: dict) -> list[dict]:
     if mode == "TRANSIT":
         for point, city_key in ((origin, "city1"), (destination, "city2")):
             if not point.get("citycode"):
-                component = request_amap("/v3/geocode/regeo", {"location": point["location"]}).get("regeocode", {}).get("addressComponent", {})
+                component = reverse_address_component(point["location"])
                 point["citycode"] = component.get("citycode")
             if not point.get("citycode"):
                 raise ValueError("Could not determine citycode for transit route")

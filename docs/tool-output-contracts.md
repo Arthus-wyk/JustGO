@@ -115,15 +115,19 @@ Dispatcher 按同一个逻辑调用最多执行 3 次（含首次）。收到已
 
 注册来源为 [记忆工具](../agent/tools/implementations/memory/mcp_tools.py)，实现来源为 [记忆存储](../service/storage/memory_store.py) 和 [结果校验](../service/travel/tool_verification.py)。
 
-## 3. 审核页本地工具，7 个
+## 3. 当前审核页私有工具
+
+审核页不通过公开 MCP 装配工具。当前模型工具包括日程、预算、地点、审核和攻略读取，名称及附近搜索，页面动作，以及 `preview_review_changes`。试算成功返回 `draft_id`、`operation_count` 和 `change_count`；完整差异由服务器直接显示给用户。宿主的 `commit_review_draft` 仅在用户确认后调用，返回保存结果、最新版本和可选撤回卡。当前接口和工具签名见 [审核助手技术实现](../agent/chat/review/technical-design.md#回合与工具)。
+
+### 历史契约（只用于阅读旧测试与轨迹）
 
 这组工具由 review_registry 装配，没有通过上述 26 个 MCP 工具注册。默认只读 registry 有 5 个，writable=true 且没有 draft 时再加入两个写工具。审核父 Agent 另外使用本轮专属的 `delegate_task`。
 
 | 工具 | 业务原始返回结构 | 说明 |
 |---|---|---|
 | get_review_context | `CompactReviewContext` | 未指定 day 返回全程摘要；指定 day 限定日程、路线与相关问题，预算保持整趟口径 |
-| search_review_places | `{success:true,query:string,places:CompactPlace[]}` | 与 MCP 搜索共用裁剪规则；失败字段保持高德返回值 |
-| search_review_hotels | `{success:true,query:string,places:CompactPlace[]}` | 同样使用 places 字段 |
+| search_review_places | `{query:string,places:CompactPlace[],matched_count:int,search_area:object}` | 必填具体 `city`。周边搜索校验站点或商圈及半径，过滤外市和超范围地点 |
+| search_review_hotels | `{query:string,places:CompactPlace[],matched_count:int,search_area:object}` | 与地点搜索使用相同范围规则，查询词可空 |
 | compare_review_route | `CompactComputedRoute` | 端点必须来自当前行程；参数错误可抛异常，由执行器包装为失败 |
 | preview_review_changes | `ReviewSnapshot & {accepted:boolean,blocking_issues:Issue[],optimization_message:string|null,draft_plan?:Plan,operations?:Operation[]}` | draft 模式额外返回 draft_plan 与 operations；accepted=false 仍是一次成功执行的试算 |
 | apply_review_changes | 成功为 `ReviewSnapshot & {applied:boolean,optimization_message:string|null}` | 拒绝为 `{success:false,error_type:"review_rejected",message:string,preview:ReviewSnapshot & {accepted:false,blocking_issues:Issue[]}}` |
@@ -131,11 +135,13 @@ Dispatcher 按同一个逻辑调用最多执行 3 次（含首次）。收到已
 
 Snapshot 类原始返回对象没有 success 字段。normalize_result 在没有显式失败信号时判定执行成功。preview 与两个保存工具的 audit 仍是完整 Audit。
 
-来源为 [审核 registry](../agent/tools/implementations/review.py) 和 [试算与验收](../service/travel/review.py)。
+此表记录先前的审核 registry。当前试算与验收集中在 [共享审核服务](../service/travel/review.py)。
 
 ### 父 Agent 委派
 
-`search_places` 委派必须提供 `search_scope`，包括单个 `category`、可空的正整数 `day` 和 `selection_count`。各类别通过独立的 `task_id` 同批委派。引用可用当前快照版本或本轮已完成任务返回的成果引用。
+`search_places` 委派必须提供 `search_scope`，包括单个 `category`、具体 `city`、可空的正整数 `day` 和 `selection_count`，以及可选的 `sub_category` 和周边锚点 `around_item_id` 或 `around_landmark`。按独立选择数量拆分 `task_id`。搜索工具返回成功但候选不足时，使用 `matched_count` 表示实际数量。地图故障或城市无法核验走错误返回。
+
+审核搜索任务用 `unmet_slots` 与 `can_retry` 报告可补查缺口。同一需求最多发起三组不同搜索，父级只续派一轮。地点编辑试算只接受用户已选地点或本轮有效 `artifact_refs` 引用的候选。读取行程的基线路段不计入新查路线。
 
 模型回复包含 `success`、`operation_id`、`data` 和 `remaining`（预算反馈）。`data` 携带任务状态、版本、`artifact_ref` 和必要候选。失败时 `artifact_ref` 为 null，错误说明集中在外层的 `error_type`、`message`、`retryable`。仅支持修正的失败操作可用 `_retry_of` 引用。详细校验继续保留在内部工具事件中。
 
@@ -354,7 +360,7 @@ type Operation = {
 };
 ```
 
-get_review_context 的单日和全程结果均按字段白名单裁剪，保留日期范围。日程不包含嵌套 POI、地图链接或长备注，路线不包含 legs、route_options 和原始上游对象，预算不包含逐项账目。reference_id、原费用、编辑提示、门票状态、锚点与跨日信息用于保持编辑依据。完整 Audit 的 metrics、status、suggestions、guide_constraints 不进入该工具的上下文结果。preview 与保存工具仍按上方 ReviewSnapshot 描述，draft_plan 包含完整计划。
+get_review_context 发给子助手的单日和全程结果均按字段白名单裁剪，保留日期范围。回合开始时，私有工作流读取的初始快照另含地点定位数据，供验证周边搜索中心和生成站点摘要。模型拿到日期、地址和站点 ID，由程序查找坐标。路线不包含 legs、route_options 和原始上游对象，预算不包含逐项账目。reference_id、原费用、编辑提示、门票状态、锚点与跨日信息用于保持编辑依据。完整 Audit 的 metrics、status、suggestions、guide_constraints 不进入子助手的上下文结果。preview 与保存工具仍按上方 ReviewSnapshot 描述，draft_plan 包含完整计划。
 
 ### 偏好与校验结论
 
@@ -377,7 +383,7 @@ raw_result 是非 JSON 结果的最多 1000 字符摘录。valid_categories 的�
 
 1. 统一包装和错误判定。normalize_result 当前将整个业务返回对象放入 data。直接改为只保留内层 payload 会改变所有调用方的访问路径。
 2. 普通聊天节点。nodes.execute_tool、verify_tool 依赖 success、data、message，并将 operation_id 与结果传入模型。
-3. 审核子 Agent。_remember_result 直接读取 data.places、data.routes，并保存 compare_review_route 的整个 data。_parse_result 通过 place_id 验证模型选中的候选。
+3. 审核子 Agent。_remember_result 直接读取 data.places、data.routes，并保存 compare_review_route 的整个 data。TaskArtifacts 保存当前任务版本的工具事实，submit_task 校验引用并组装 TaskResult。
 4. 审核父 Agent、Workflow 和 HTTP。依赖 plan_version、accepted、blocking_issues、applied、draft_plan、operations 等具体字段。preview 执行成功和提案通过验收是两个判断。
 5. 行程生成、地图及规划服务。直接调用 amap_search_places、amap_compute_route 等 Python 函数，因此修改业务原始返回值会同时影响工具之外的调用者。
 6. 校验器。verify_last_tool_result 及应用内 verify_tool_result 直接读取业务 success、plan、places、issues、route_errors，调整返回路径需要同步修改。
@@ -397,3 +403,47 @@ raw_result 是非 JSON 结果的最多 1000 字符摘录。valid_categories 的�
 ## 7. 核对方式与边界
 
 逐项读取注册表、业务函数返回分支、normalize_result 与直接消费位置，并核对注册名称覆盖。没有调用写库、记忆更新、真实高德或模型接口。高德原始对象与持久化规划扩展字段按开放结构列出，没有把示例形态当成已强制执行的 Schema。
+
+## 8. 审核子任务提交（2026-11-20）
+
+- 三个子角色均从私有 ToolRegistry 获得 `submit_task(result_refs, summary)` 的完整参数定义。子角色不再使用最终 JSON response_format；父角色继续使用原来的决策 Schema。
+- 子任务工具成功后，程序校验并保存结果，向模型返回 `data.result_refs`。地点引用与 `data.places` 顺序对应；行程基线、路线和试算使用不同类型的引用。引用仅在当前运行、任务、版本内有效，不接受模型指定任务身份或写权限。
+- `submit_task` 只能单独调用，提交成功即结束子任务；不消耗领域工具额度。引用无效时返回 INVALID_ARGUMENT，仍保留领域工具；模型步骤上限仍有效。
+- 搜索只能提交工具核实的地点。候选不足且仍有搜索额度时拒绝提前提交；额度用尽后提交 needs_replan 及真实缺口。异常、超时或未提交时，Harness 保留 verified_places 等事实，但不生成完成成果引用。
+- 编辑只能提交最近一次有效试算的引用。程序直接读取试算操作，模型不能在最终输出替换操作；新的试算调用使旧引用失效。`unchanged=true` 交付 kind=unchanged、operations=[]，不生成编辑或保存。审核只能提交上下文或路线引用。
+- 父助手负责调度、组合候选与用户确认；编辑子助手拟定修改并调用预览入口；工作流继续负责版本检查和授权保存。无变化请求仍可调用预览入口做现值核实，但不会运行路线试算。
+- 新实现：`agent/chat/review/submission.py`。本轮未调用真实模型、高德或业务库。
+
+
+## 7. 审核助手交互契约 v1（2026-11-22）
+
+当前审核交互以 `agent/chat/review/contracts.py` 和 `output.py` 为准；前文涉及旧审核父子实现、草稿和导航的说明仅为历史接口记录。
+
+响应统一包含 `schema_version=1`、`run_id`、`plan_version`、`status`、`message`、`blocks`、`error` 和 `usage`。
+`blocks` 按 `kind` 区分：`text`、`question`、`candidates`、`day`、`budget`、`audit`、`guide`、`place_detail`、`task_status`、`commit`。
+所有公开块经过 Pydantic 严格校验和有限数值检查；不接受 `ui`、定位、跳转或任意图片 URL。
+
+- `question`：`question_id`、`title`、2～3 个 `{id,label,description?}` 选项、`multiple`、`recommended_ids`、`allow_custom=true`、`expires_at`（UTC Unix 秒）。一次只展示一个问题。
+- `candidates`：城市、品类、搜索半径及地点卡片列表。卡片含真实 `place_id` 引用、名称、地址、同源图片接口、步行分钟、停留分钟、人均估价、币种、费用状态和来源。未知值为 `null`；缺图前端显示占位。图片、费用等由地图证据投影，不接受模型自行填写。
+- `commit`：真实保存回执 `commit_id` 与 `plan_version`。前端据此重新读取行程，不执行导航动作。
+
+状态流：`running -> waiting_user -> running -> done/failed`；等待状态还可进入 `cancelled/expired/stale`。
+等待有效期为30分钟，无模型或工具调用，也不消耗执行时限。累计模型、工具及地图调用额度跨恢复保留。
+每个会话的等待检查点写入现有 `REVIEW_HISTORY_DB_PATH` SQLite 文件，包含对话、任务进度、当前作用域证据及已保存回执，不保存连接或协程。
+
+回答使用原 POST `/api/plans/{plan_id}/planning/assistant`：
+
+```json
+{"conversation_id":"chat","message_id":"unique-answer","plan_version":"64位当前版本",
+ "resume_run_id":"原run_id","text":"可选的显示文本",
+ "answer":{"question_id":"当前问题ID","option_ids":["option_id"],"custom_text":"自定义回答或补充"}}
+```
+
+回答先匹配当前问题和选项，原子领取后把原问题、所选标签及自定义文本加入上下文，再继续执行。
+回答并不授权直接写入：修改仍执行原有证据、状态、排程和数据库版本校验。
+历史摘要只能帮助理解指代，不能恢复其他 Run 的写入证据。
+相同消息幂等回放；不同消息争抢同一问题仅一个成功。HTTP冲突为409，格式错误422；流式错误在最终结果的 `http_status` 中表示。
+
+GET 同一路径带 `conversation_id` 可恢复等待界面；POST 同一路径加 `/cancel`，提交 `conversation_id/run_id/plan_version` 直接取消等待，不调用模型，也不撤回已保存内容。
+版本变化使旧问题失效，允许重新发起请求。执行进程异常退出后，运行占用最多保留240秒，随后标记失败，要求重新读取行程；不重放可能已执行的写入。
+本机 SQLite 沿用现有单机部署边界，多主机部署需共享事务存储；该文件包含授权行程和用户回答，应沿用现有访问与备份保护。

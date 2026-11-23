@@ -12,3 +12,11 @@ test('copies all turns, model context, tools and truncation notice once per even
   for (const value of ['system-context', 'first-question', 'followup-question', 'place-result', 'second-answer', '截断', 'call-123', 'turn-1', 'length', 'inputTokens', 'durationMs', 'attempt']) assert.ok(text.includes(value));
   assert.equal(text.split('system-context').length - 1, 1);
 });
+
+test('review role and tool call/result remain readable when copied', () => {
+  const text = formatLogContext({ run: { sessionId: 'review', status: 'completed', source: 'review' }, events: [
+    { type: 'tool_use', role: 'parent', agentId: 'parent-1', toolCallId: 'call-1', tool: 'read_review_day', arguments: { day: 1 } },
+    { type: 'tool_result', role: 'search', agentId: 'search-1', parentAgentId: 'parent-1', toolCallId: 'call-1', result: { data: { name: '公开餐厅' } } },
+  ] });
+  for (const value of ['路线助手', '父助手', '搜索子助手', 'Tool call', 'Tool result', 'call-1', '公开餐厅']) assert.ok(text.includes(value), value);
+});

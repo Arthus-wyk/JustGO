@@ -9,37 +9,35 @@ import traceback
 import uuid
 import base64
 import re
-from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import WebSocket, WebSocketDisconnect, BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from pydantic import ValidationError
 
 from agent.planning.planner import run_planning_action
-from agent.chat.runtime.execution import ReviewStepTimeout
+from agent.chat.review.contracts import DraftDecision, EditLink, Identifier, UndoRequest
+from agent.chat.review.model_adapter import ModelAdapter
+from agent.chat.review.workflow import ReviewWorkflow
 from agent.planning.implementations.roadbook import generate_roadbook, roadbook_signature, roadbook_snapshot
-from service.chat import handle_chat, public_message_items
 from service.runtime_logs import event_entries, list_runs, read_run
 from service.storage.travel_db import (
-    delete_plan, get_conversation, get_plan, list_conversations, list_messages,
-    list_plan_summaries, save_conversation, save_plan,
+    delete_plan, get_plan,
+    list_plan_summaries, save_plan,
 )
 from service.travel.itinerary_audit import audit_plan
 from service.travel.guide import split_guide_days
 from service.travel.planning import create_draft, itinerary_sheet
 from service.travel.map_planning import day_map, roadbook_map
-from service.storage import planning_jobs
-from service.travel.review import save_review_action
-from service.travel.review_interaction import ReviewInteractions
+from service.storage import planning_jobs, review_undo
+from service.travel.review import REVIEW_ACTIONS, save_review_action
 from service.travel.generation_jobs import execute_job
 from service.integrations.travel_amap import place_photo_url, retry_amap_call
 from service.mcp.server import amap_search_places
 from service.storage.travel_db import read_map_cache
-from service.utils.model_client import AVAILABLE_MODELS, validate_model
-from service.utils.runtime_log import trace_run
-from service.utils.transcript_log import TranscriptLogger
+from service.utils.model_client import AVAILABLE_MODELS, create_model_client, validate_model
 
 
 def _public_plan(plan):
@@ -62,12 +60,6 @@ def _public_plan(plan):
     return {**plan, "routes": routes}
 
 
-def new_conversation(*, conversation_id: str, plan_id: str | None, title: str) -> dict:
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    return {"conversation_id": conversation_id, "plan_id": plan_id, "title": title,
-            "created_at": now, "updated_at": now}
-
-
 def _result(data, error=None, error_status=500):
     return JSONResponse({"success": False, **error}, status_code=error_status) if error else {"success": True, **data}
 
@@ -82,9 +74,19 @@ def _require_local_log_request(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Runtime logs are available only on localhost.")
 
 
-def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0]) -> FastAPI:
+def _require_local_review(request: Request) -> None:
+    local_hosts = {"127.0.0.1", "localhost", "::1"}
+    origin = request.headers.get("origin")
+    if (not request.client or request.client.host not in local_hosts or request.url.hostname not in local_hosts
+            or any(name == "forwarded" or name.startswith("x-forwarded-") for name in request.headers)
+            or (origin and urlsplit(origin).hostname not in local_hosts)):
+        raise HTTPException(status_code=403, detail="路线助手仅供本机开发联调。")
+
+
+def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_enabled: bool = False) -> FastAPI:
     app = FastAPI(title="Travel Planner API", version="0.1")
     from service.api.request_logging import RequestLoggingMiddleware
+    review = ReviewWorkflow(lambda: ModelAdapter(create_model_client(), model), get_plan) if review_enabled else None
 
     @app.middleware("http")
     async def api_headers(request: Request, call_next):
@@ -122,7 +124,7 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0]) -> FastAPI:
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "model": model, "routes": ["plans", "planning", "conversations", "messages", "chat"]}
+        return {"ok": True, "model": model, "routes": ["plans", "planning"]}
 
     @app.get("/api/plans")
     def plans():
@@ -150,10 +152,6 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0]) -> FastAPI:
         save_plan(plan)
         return {"success": True, "plan": plan}
 
-    @app.get("/api/plans/{plan_id}/conversations")
-    def plan_conversations(plan_id: str):
-        data, error = list_conversations(plan_id)
-        return _result({"conversations": data}, error)
 
     @app.get("/api/plans/{plan_id}/planning/audit")
     def plan_audit(plan_id: str):
@@ -182,65 +180,94 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0]) -> FastAPI:
             raise HTTPException(status_code=404, detail="Plan not found")
         return day_map(plan, day, include_sheet=True) if sheet else day_map(plan, day)
 
-    review_interactions = ReviewInteractions()
-
-    async def run_review_request(plan_id, payload, on_progress=None):
-        """运行审核请求并关联诊断记录。"""
-        session_id = f"review-{uuid.uuid5(uuid.NAMESPACE_URL, plan_id).hex}"
-        transcript = TranscriptLogger(Path.cwd(), session_id=session_id)
-        message = payload.get("message")
-        diagnostic_input = message[:4000] if isinstance(message, str) else "继续路线审核交互"
-        try:
-            with trace_run(transcript, model=model, text=diagnostic_input) as run:
-                result = await review_interactions.run(plan_id, model, payload, on_progress=on_progress)
-                status = {"clarify": "needs_input", "proposal": "needs_input",
-                          "failed": "failed", "partial": "failed", "save_unknown": "failed"}.get(result["status"], "completed")
-                run.finish(status, result["message"])
-                return {**result, "run_id": run.run_id}
-        except planning_jobs.PlanConflict as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ReviewStepTimeout as exc:
-            raise HTTPException(status_code=504, detail=str(exc)) from exc
-
     @app.post("/api/plans/{plan_id}/planning/assistant")
-    async def review_assistant(plan_id: str, payload: dict = Body(...), stream: bool = False):
-        """返回审核结果，或按行实时传送步骤进度与最终结果。"""
-        if not stream:
-            return await run_review_request(plan_id, payload)
-        events = asyncio.Queue()
-
-        def publish(message):
-            """将当前步骤加入响应流。"""
-            events.put_nowait({"type": "progress", "message": message})
-
-        async def produce():
-            """把最终结果或异常放入队列。"""
+    async def review_assistant(plan_id: str, request: Request, payload: dict = Body(...), stream: bool = False):
+        async def reply() -> dict:
+            if review is None:
+                return {"status": "failed", "message": "路线助手暂未开放。", "blocks": []}
             try:
-                result = await run_review_request(plan_id, payload, publish)
-                events.put_nowait({"type": "result", "data": result})
-            except HTTPException as exc:
-                events.put_nowait({"type": "error", "status": exc.status_code, "message": exc.detail})
+                return await review.message("local", plan_id, payload)
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from None
             except ValueError as exc:
-                events.put_nowait({"type": "error", "status": 400, "message": str(exc)})
-            except Exception:
-                logging.getLogger(__name__).exception("路线助手流式请求失败")
-                events.put_nowait({"type": "error", "status": 500, "message": "路线助手请求失败，请重试。"})
+                if str(exc) in {"STALE_PLAN_VERSION", "REVIEW_RUN_CONFLICT"}:
+                    raise HTTPException(status_code=409, detail=str(exc)) from None
+                raise HTTPException(status_code=422, detail="路线助手请求格式无效。") from None
 
-        async def stream_events():
-            """发送完整 JSON 行，连接关闭时停止剩余工作。"""
-            worker = asyncio.create_task(produce())
+        if review is not None:
+            _require_local_review(request)
+        if not stream:
+            return await reply()
+
+        async def events():
+            if review is not None:
+                yield '{"type":"progress","data":{"status":"running"}}\n'
             try:
-                while True:
-                    event = await events.get()
-                    yield json.dumps(jsonable_encoder(event), ensure_ascii=False) + "\n"
-                    if event["type"] != "progress":
-                        break
-            finally:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+                result = await reply()
+            except HTTPException as exc:
+                result = {"status": "failed", "message": exc.detail, "blocks": [], "http_status": exc.status_code}
+            yield json.dumps({"type": "result", "data": result}, ensure_ascii=False) + "\n"
 
-        return StreamingResponse(stream_events(), media_type="application/x-ndjson",
+        return StreamingResponse(events(), media_type="application/x-ndjson",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.post("/api/plans/{plan_id}/planning/assistant/cancel")
+    async def cancel_review_assistant(plan_id: str, request: Request, payload: dict = Body(...)):
+        if review is None:
+            raise HTTPException(status_code=404, detail="路线助手暂未开放。")
+        _require_local_review(request)
+        try:
+            return await review.cancel("local", plan_id, payload)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            code = 409 if str(exc) in {"STALE_PLAN_VERSION", "REVIEW_RUN_CONFLICT"} else 422
+            raise HTTPException(status_code=code, detail="问题已失效或请求格式无效。") from None
+
+    @app.get("/api/plans/{plan_id}/planning/assistant")
+    async def review_assistant_status(plan_id: str, request: Request, conversation_id: str, run_id: str | None = None):
+        if review is None:
+            raise HTTPException(status_code=404, detail="路线助手暂未开放。")
+        _require_local_review(request)
+        try:
+            return await review.status("local", plan_id, conversation_id, run_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    @app.post("/api/plans/{plan_id}/planning/assistant/draft")
+    async def review_draft(plan_id: str, request: Request, payload: DraftDecision):
+        """接收用户对已有草稿的决策。提交内容由会话取回，HTTP 请求只传草稿引用。"""
+        if review is None:
+            raise HTTPException(status_code=404, detail="路线助手暂未开放。")
+        _require_local_review(request)
+        try:
+            return await review.decide("local", plan_id, payload)
+        except planning_jobs.PlanConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+
+    @app.get("/api/plans/{plan_id}/planning/assistant/undo")
+    def review_undo_cards(plan_id: str, request: Request, conversation_id: Identifier):
+        if review is None:
+            raise HTTPException(status_code=404, detail="路线助手暂未开放。")
+        _require_local_review(request)
+        try:
+            return {"cards": review_undo.cards(plan_id, "local", conversation_id)}
+        except planning_jobs.PlanConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    @app.post("/api/plans/{plan_id}/planning/assistant/undo")
+    def undo_review_edit(plan_id: str, request: Request, payload: UndoRequest):
+        if review is None:
+            raise HTTPException(status_code=404, detail="路线助手暂未开放。")
+        _require_local_review(request)
+        try:
+            return review_undo.undo(plan_id, "local", payload.conversation_id, payload.action_id, payload.plan_version)
+        except planning_jobs.PlanConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
 
     def confirmed_roadbook_plan(plan_id):
         plan, error = get_plan(plan_id)
@@ -360,20 +387,58 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0]) -> FastAPI:
         return {"success": True, "job": planning_jobs.read_job(plan_id)}
 
     @app.post("/api/plans/{plan_id}/planning/{action}")
-    def planning_action(plan_id: str, action: str, payload: dict = Body(...), include_version: bool = False):
+    def planning_action(plan_id: str, action: str, request: Request, payload: dict = Body(...), include_version: bool = False):
         plan, error = get_plan(plan_id)
         if error or plan is None:
             raise HTTPException(status_code=404, detail=(error or {}).get("message", "Plan not found"))
-        if action in {'review_changes', 'optimize_routes'}:
+        scope_version = planning_jobs.fingerprint(plan)
+        if "plan_version" in payload and payload["plan_version"] != scope_version:
+            raise HTTPException(status_code=409, detail="行程已更新，请重新读取行程。")
+        intent = None
+        undo_unavailable = False
+        if "edit_link" in payload:
+            if action != "review_changes" or payload.get("plan_version") != scope_version:
+                raise HTTPException(status_code=409, detail="此编辑关联已失效。")
+            _require_local_review(request)
             try:
-                outcome = save_review_action(plan, action, payload)
+                link = EditLink.model_validate(payload["edit_link"])
+            except ValidationError:
+                raise HTTPException(status_code=422, detail="编辑关联格式无效。") from None
+            edit_block = review.edit_block("local", plan_id, link.conversation_id, link.action_id, scope_version) if review else None
+            kind = edit_block["edit_kind"] if edit_block else None
+            operation = {"budget": "update_budget", "activity": "update_activity"}.get(kind)
+            operations = payload.get("operations")
+            if operation and (not isinstance(operations, list) or len(operations) != 1
+                    or not isinstance(operations[0], dict) or operations[0].get("action") != operation
+                    or not isinstance(operations[0].get("payload"), dict)):
+                raise HTTPException(status_code=409, detail="只支持撤回一笔关联的预算或地点详情修改。")
+            if operation:
+                values = operations[0]["payload"]
+                activity_id = values.get("activity_id") if kind == "activity" else None
+                if kind == "activity":
+                    allowed_fields = {"activity_id", "duration_minutes", "estimated_cost", "ticket_required", "visit_tips"}
+                    item_id = edit_block.get("item_id")
+                    if (not isinstance(activity_id, str) or not activity_id or values.keys() - allowed_fields
+                            or (item_id and not any(item["item_id"] == item_id and item.get("reference_id") == activity_id
+                                                   for item in plan.get("itinerary", ())))):
+                        raise HTTPException(status_code=409, detail="关联地点或详情字段不符，请重新打开编辑。")
+                intent = review_undo.EditIntent(link.action_id, "local", link.conversation_id, scope_version, kind, activity_id)
+            else:
+                undo_unavailable = True
+        # 审核页发起的交通复比走共享审核事务，初次规划仍按原候选流程保存。
+        if action in REVIEW_ACTIONS or (action == "candidates" and plan.get("planning", {}).get("stage") == "review"):
+            try:
+                outcome = save_review_action(plan, action, payload, intent=intent) if intent else save_review_action(plan, action, payload)
             except planning_jobs.PlanConflict as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except RuntimeError as exc:
                 raise HTTPException(status_code=500, detail=str(exc)) from exc
         else:
             outcome = run_planning_action(plan, action, payload)
-            save_plan(outcome["plan"])
+            try:
+                save_plan(outcome["plan"], expected_version=scope_version)
+            except planning_jobs.PlanConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
             if include_version:
                 saved, saved_error = get_plan(plan_id)
                 if saved_error or saved is None:
@@ -384,44 +449,13 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0]) -> FastAPI:
             response["plan_version"] = planning_jobs.fingerprint(outcome["plan"])
         if outcome.get("audit"):
             response["audit"] = outcome["audit"]
+        if outcome.get("undo_card"):
+            response["undo_card"] = outcome["undo_card"]
+        if undo_unavailable:
+            response["undo_unavailable"] = True
         if action == 'optimize_routes':
             response['optimization_message'] = outcome['optimization_message']
         return response
-
-    @app.get("/api/conversations")
-    def conversations():
-        data, error = list_conversations()
-        return _result({"conversations": data}, error)
-
-    @app.post("/api/conversations")
-    def create_conversation(payload: dict = Body(...)):
-        conversation = new_conversation(
-            conversation_id=str(payload.get("conversation_id") or uuid.uuid4().hex),
-            plan_id=payload.get("plan_id") or None,
-            title=str(payload.get("title") or "新对话"),
-        )
-        save_conversation(conversation)
-        return {"success": True, "conversation": conversation}
-
-    @app.get("/api/conversations/{conversation_id}")
-    def conversation_detail(conversation_id: str):
-        data, error = get_conversation(conversation_id)
-        missing = error and "not found" in error.get("message", "").lower()
-        return _result({"conversation": data}, error, 404 if missing else 500)
-
-    @app.get("/api/conversations/{conversation_id}/messages")
-    def conversation_messages(conversation_id: str):
-        data, error = list_messages(conversation_id)
-        missing = error and "not found" in error.get("message", "").lower()
-        return _result({"messages": public_message_items(data or [])}, error, 404 if missing else 500)
-
-    @app.post("/api/conversations/{conversation_id}/messages")
-    async def send_conversation_message(conversation_id: str, payload: dict = Body(...)):
-        message = str(payload.get("content") or payload.get("message") or "").strip()
-        if not message:
-            raise HTTPException(status_code=400, detail="content must not be empty.")
-        return await handle_chat(server_file=server_file, model=validate_model(payload["model"]) if "model" in payload else model,
-                                 conversation_id=conversation_id, user_message=message)
 
     @app.get("/api/logs/runs")
     def runtime_runs(
@@ -468,13 +502,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8788)
     parser.add_argument("--server", type=Path, default=Path(__file__).resolve().parents[2] / "mcp_server.py")
+    parser.add_argument("--review-assistant-local", action=argparse.BooleanOptionalAction,
+                        help="Enable the route assistant on loopback (enabled by default on loopback).")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    is_loopback = args.host in {"127.0.0.1", "localhost", "::1"}
+    if args.review_assistant_local and not is_loopback:
+        raise SystemExit("The local review assistant requires a loopback host.")
+    review_enabled = is_loopback and args.review_assistant_local is not False
     planning_jobs.recover_jobs()
-    uvicorn.run(create_app(args.server.resolve()), host=args.host, port=args.port)
+    uvicorn.run(create_app(args.server.resolve(), review_enabled=review_enabled),
+                host=args.host, port=args.port, proxy_headers=not review_enabled)
 
 
 if __name__ == "__main__":

@@ -80,6 +80,10 @@ def _turn_summaries(events):
                 run["model"] = event["model"]
             if event.get("type") == "generation_error" and event.get("stage") == "generation_job":
                 run["status"] = "failed"
+        elif event.get("source") == "review":
+            run.update(source="review", planId=event.get("planId", ""), conversationId=event.get("conversationId", ""))
+            if event.get("model"):
+                run["model"] = event["model"]
         run["updatedAt"] = max(run.get("updatedAt", ""), event.get("timestamp", ""))
         run["eventCount"] += 1
         if event.get("type") == "run_start":
@@ -178,7 +182,7 @@ def event_entries(events, search=""):
             continue
         event_id = hashlib.sha256(repr((identity, occurrence)).encode()).hexdigest()[:32]
         summary = {key: event[key] for key in ("type", "timestamp", "stage", "durationMs", "status",
-                                               "tool", "attempt", "usage", "isError") if key in event}
+                                               "tool", "attempt", "usage", "isError", "role", "agentId", "parentAgentId", "toolCallId") if key in event}
         summary["eventId"] = event_id
         summary["pairedRequest"] = event.get("type") == "model_response" and paired_request is not None
         if event.get("type") == "tool_result" and re.search(

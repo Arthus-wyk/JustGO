@@ -1,16 +1,12 @@
 # Travel Planner · 智能旅行规划助手
 
-基于 **LangGraph + 多模型服务 + MCP + MySQL + React** 的旅行规划项目。用户通过自然语言创建或调整旅行，Agent 调用工具保存需求、安排每日活动、搜索地点与酒店、计算交通路线、维护候选推荐和预算，并检查行程是否合理。
+基于 **LangGraph + 多模型服务 + MCP + MySQL + React** 的旅行规划项目。用户通过规划向导创建旅行、生成攻略和路线，并在审核页手动调整后确认行程。MCP 工具提供地点查询和旅行数据管理能力。
 
 提供 React 网页和供 MCP 客户端连接的 stdio 工具服务。
 
 ## Agent 执行方式
 
-HTTP 对话调用 `agent.chat.planner.run_turn(AgentRequest, AgentContext)`，共用一张对话 LangGraph 和一条工具执行链。表单规划由另一张 LangGraph 的主 Agent 协调专业节点。旧 `service/agent/` 及双执行器已移出运行路径，不再使用临时切换环境变量。
-
-节点顺序：准备记忆 → 理解请求 → 筛选工具 → 模型 → 单个工具 → 结果校验 → 模型 → 公开回复。历史、模型工作上下文和本轮新消息分别管理，压缩不会导致回复漏存。
-
-代码职责和中文阅读顺序见 [Agent 核心导读](docs/agent-migration-guide.md)。表单规划另有 LangGraph 主 Agent／专业节点工作流。当前没有启用审批、跨进程恢复或多用户隔离。
+规划 API 和后台生成任务通过 `agent/planning/planner.py` 执行行程生成与审核。审核页路线助手支持查询、地点选择和批量修改试算，经用户确认后使用共享审核服务保存。当前入口见 [Agent 目录说明](agent/README.md)。
 
 ## 快速开始
 
@@ -37,7 +33,7 @@ $env:AMAP_API_KEY = "your-amap-web-service-key"
 
 数据库主机、端口、用户、库名的默认值如上；密码请显式设置为自己的 MySQL 密码。MCP 服务启动时自动创建数据库及 `travel_plans`、`conversations`、`messages` 表，数据库账户需要相应建库、建表权限。
 
-在网页的攻略生成和行程对话界面，通过“模型”下拉框选择本次使用的模型。默认使用 `deepseek-ai/DeepSeek-V4.1-Flash`，也可选择 `Qwen/Qwen3.5-122B-A10B` 或原有的 `zai-org/GLM-5.3-Flash`。
+在网页的攻略生成界面，通过“模型”下拉框选择本次使用的模型。默认使用 `deepseek-ai/DeepSeek-V4.1-Flash`，也可选择 `Qwen/Qwen3.5-122B-A10B` 或原有的 `zai-org/GLM-5.3-Flash`。
 
 在项目根目录的 `.env` 中配置服务地址和密钥。新安装可复制 `.env.example`。
 
@@ -60,6 +56,8 @@ SILICONFLOW_API_KEY=your-siliconflow-api-key
 uv run python api_server.py
 ```
 
+本机启动时默认开启路线助手。打开任一审核中的行程，点击「路线助手」。临时关闭可加 `--no-review-assistant-local`。真实服务验收见 [审核页手动验收](agent/chat/review/development-plan.md#用户手动验收)。
+
 ```powershell
 # 另一个窗口：前端
 cd frontend
@@ -67,7 +65,6 @@ npm ci
 npm run dev
 ```
 
-后端默认地址为 `http://127.0.0.1:8787`；打开 Vite 输出的网页地址（通常为 `http://127.0.0.1:5173`），点击“新建行程”填写目的地、出发地、出发日期、旅行天数、人数和预算，返回日期会自动计算。随后选择往返交通，上传攻略图片或粘贴文字，由 Agent 识别地点、匹配地图位置、安排住宿并生成逐日路线。审核页可拖动景点调整当天顺序或移至其他天，并修改游玩时长、门票信息与注意事项；审核修改保留在页面内，切换日期时仍可继续编辑。可调整每日出发时间并预览到达时刻，点击“保存所有修改”后更新路线和预算。车次及航班按固定时刻保留。审核通过后可打开行程单、打印或保存为 PDF，并记录机酒和门票的已购买状态与实际总价。已有行程仍可在详情页创建关联对话继续修改；聊天框支持 Ctrl+Enter / Cmd+Enter 发送。
 
 飞机、火车和大巴候选班次时间仅用于规划，价格未知，不计入已知费用。酒店每晚房价与景点门票没有可靠报价时也保持未知。新向导统一使用人民币；高德 POI 返回的饭店人均消费、选中路线的公交或打车费用，以及用户记录的实际支出会计入已知费用，未知项在审核页提示。酒店和活动地点优先使用高德 POI 候选；没有地图密钥或查询失败时，酒店显示待定位方案，活动提供默认不选的主题建议。攻略图片先通过本机 RapidOCR 识别文字，再由已配置的模型按 [攻略识别 skill](.agents/skills/guide-recognition/SKILL.md) 提取地点和提示；原图不保存，文字与地点会显示供用户核对。模型不可用时提取操作会明确失败。地点间路线在地图服务可用时比较步行、公交和驾车的预计时长，否则按临时通勤估算并在审核中提示。路线审核提示会随日期或行程节点显示，预算等全程提示显示在审核页顶部。可带着审核提示确认并生成行程单。
 
@@ -103,17 +100,7 @@ uv run python server.py
 
 ## 重点模块：做什么、亮点与使用方式
 
-### 1. Agent 核心与执行护栏
-
-代码：[agent/chat/planner.py](agent/chat/planner.py)、[agent/chat/runtime/agent_loop.py](agent/chat/runtime/agent_loop.py)、[agent/chat/runtime/nodes.py](agent/chat/runtime/nodes.py)。
-
-`run_turn` 接受明确请求和运行资源，返回 `AgentResult`。图控制步骤，模型选择具体工具；支持原生及嵌入 JSON 工具调用、最多 8 轮决策和空承诺护栏。异常携带已完成产物，取消仍保持取消语义，不自动重跑写入。
-
-### 2. 意图理解与工具路由
-
-代码：[agent/intent.py](agent/intent.py)、[agent/prompts.py](agent/prompts.py)、[agent/router.py](agent/router.py)。
-
-当前计划由调用方明确提供，不从系统提示反向猜测；规则提取目标、领域和槽位，模糊指代交给拥有完整历史的模型。意图不生成第二套执行流程。专业 Agent 可通过 `allowed_tools` 限制能力。
+当前规划入口见 [Agent 目录说明](agent/README.md)。
 
 ### 3. 旅行计划与需求管理
 
@@ -163,15 +150,9 @@ uv run python server.py
 - **亮点**：`rank_recommendations` 使用规则综合评分、评价数量、价格档位、类别、营业状态及偏好关键词；返回分数、推荐理由 `reasons` 和取舍 `tradeoffs`，方便解释选择。
 - **怎么用**：搜索候选后调用 `rank_recommendations` 排序，再用 `add_recommendation` 保存；确定后再安排日程。用 `add_budget_item` 记录费用，用 `summarize_travel_plan` 或审计查看费用与覆盖情况。
 
-### 7. 长期偏好与中期记忆
+### 7. 偏好存储
 
-代码：[agent/chat/runtime/memory.py](agent/chat/runtime/memory.py)、[service/storage/memory_store.py](service/storage/memory_store.py)、[agent/tools/implementations/memory/](agent/tools/implementations/memory/)。
-
-- **做什么**：在当前对话之外，保留稳定的旅行偏好和旅行中的明确要求，供后续理解需求时参考。
-- **亮点**：长期偏好使用可阅读的 Markdown，按兴趣、酒店、餐厅、节奏等类别去重追加；模型提取记忆时区分稳定偏好与单次旅行要求，并提示当前明确要求优先。
-- **怎么用**：输入“我平时喜欢安静的酒店，旅行节奏要慢一些”，或用 `update_travel_preference_profile` 显式写入偏好；`read_travel_preference_profile` 查看画像。输入“这次不要参考历史”会跳过本次长期和中期记忆的使用及后续记忆提取。
-
-文件位于 `data/memory/travel_preference_profile.md` 和 `data/memory/mid_term_memory.jsonl`。中期读取默认取最近 30 条，当前没有按 `plan_id` 过滤；“不要参考历史”不会删除已有文件，也不会清空当前对话。
+MCP 偏好读写工具与存储实现保留，普通聊天的自动记忆提取已移除。
 
 ### 8. 工具契约、领域目录与执行策略
 
@@ -193,32 +174,18 @@ uv run python server.py
 
 代码：[service/api/server.py](service/api/server.py)、[frontend/src/App.jsx](frontend/src/App.jsx)、[frontend/package.json](frontend/package.json)。
 
-- **做什么**：用 Python 标准库 HTTP 服务连接浏览器与 Agent；React 展示行程列表、日程时间线、路线、推荐、约束和持久化对话。
-- **亮点**：聊天与旅行计划关联，创建计划后可直接跳转详情；前端无需直接连接 MCP 或 MySQL。
-- **怎么用**：按快速开始启动前后端；通过 `/api/health` 检查 HTTP 服务响应。网页聊天当前等待完整 JSON 响应，未使用流式展示。
+- **做什么**：用 Python 标准库 FastAPI 服务连接浏览器与规划流程；React 展示行程列表、日程时间线、路线、推荐、约束。
 
 | HTTP 接口 | 用途 |
 | --- | --- |
 | `GET /api/health` | 查看服务状态与默认模型 |
 | `GET /api/models` | 获取可选模型和默认模型 |
 | `GET /api/plans`、`GET /api/plans/{plan_id}` | 查看计划列表、详情 |
-| `GET /api/conversations`、`GET /api/plans/{plan_id}/conversations` | 查看全部或某个计划的对话 |
-| `GET /api/conversations/{conversation_id}` | 查看对话信息 |
-| `GET /api/conversations/{conversation_id}/messages` | 查看对话消息 |
-| `POST /api/conversations` | 创建对话，可传入 `plan_id` |
-| `POST /api/conversations/{conversation_id}/messages` | 发送消息并运行 Agent |
 
-先创建会话并取得 `conversation_id`，再通过对应的消息接口发送内容。
 
-### 11. 请求重试、上下文压缩与结果验证
+### 11. 请求重试与结果验证
 
-代码：[infrastructure/llm.py](infrastructure/llm.py)、[agent/chat/runtime/compress.py](agent/chat/runtime/compress.py)、[agent/tools/schemas/outputs.py](agent/tools/schemas/outputs.py)、[service/travel/tool_verification.py](service/travel/tool_verification.py)。
-
-模型适配处理退避、备用模型、认证恢复、流式降级和遥测；Agent 提供上下文压缩策略。旅行规则负责审计数据完整性、空地图结果和路线刷新问题。
-
-每次工具操作有 `operation_id`。修正参数时模型可用内部 `_retry_of` 关联失败操作；该字段在执行前被移除，不改变 MCP 参数。一个活动的成功不会清除另一个活动的失败。
-
-上下文压缩有损，但仅修改模型工作消息；持久化始终使用独立的 `new_messages`。
+模型请求重试见 infrastructure/llm.py，工具结果验证见 service/travel/tool_verification.py。
 
 ### 12. 对话日志、API 遥测与用量统计
 
@@ -273,7 +240,6 @@ agent/
   planning/                    # planner 入口、schemas、runtime、implementations
   tools/                       # 共享 schemas、registry、dispatcher、retry、implementations
 service/
-  chat.py                      # HTTP 聊天用例
   api/                         # HTTP 路由、JSON、状态码
   travel/                      # 旅行领域规则
   storage/                     # MySQL、Markdown、JSONL 存储
@@ -282,7 +248,7 @@ infrastructure/                # 模型和 MCP 连接适配
 tests/                         # 行为回归、协议快照和依赖边界
 ```
 
-建议从 [Agent 目录说明](agent/README.md)、`agent/chat/planner.py` 与 `agent/planning/planner.py` 开始，再看各自的 runtime 和共享工具。
+建议从 [Agent 目录说明](agent/README.md) 和 `agent/planning/planner.py` 开始。
 
 历史迁移计划保留在 `docs/superpowers/plans/`。旧源码在忽略的 `data/` 中留有本地备份，运行时不会导入。
 
