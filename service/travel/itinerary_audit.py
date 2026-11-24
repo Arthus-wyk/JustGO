@@ -209,7 +209,7 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
         for item in guided_budget["items"]:
             if item.get("selection_changed"):
                 issues.append(issue("purchased_item_changed", "high", f"已购买的 {item['label']} 不在当前选择中，请确认改签或保留。", item["reference_id"]))
-        if guided_budget["remaining"] < 0:
+        if budget > 0 and guided_budget["remaining"] < 0:
             issues.append(issue("budget_overrun", "high", f"当前估算与已付金额合计 {guided_budget['estimated_total']}，超过预算 {budget}。", None))
         if guided_budget["has_unknown_ticket_costs"]:
             issues.append(issue("unknown_ticket_cost", "medium", "部分活动门票价格未知，预算可能继续增加。", None))

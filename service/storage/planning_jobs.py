@@ -39,7 +39,13 @@ def ensure_jobs():
             plan_id VARCHAR(191) PRIMARY KEY, job_id CHAR(32) NOT NULL,
             input_hash CHAR(64) NOT NULL, status VARCHAR(20) NOT NULL,
             stage VARCHAR(80) NOT NULL, error TEXT NOT NULL,
+            created_at DATETIME NULL,
             updated_at DATETIME NOT NULL) CHARACTER SET utf8mb4""")
+        try:
+            cur.execute("ALTER TABLE planning_jobs ADD COLUMN created_at DATETIME NULL")
+        except Exception as exc:
+            if "duplicate" not in str(exc).lower() and "1060" not in str(exc):
+                raise
         cur.execute("""CREATE TABLE IF NOT EXISTS planning_job_checkpoints (
             plan_id VARCHAR(191) PRIMARY KEY, input_hash CHAR(64) NOT NULL,
             state_json LONGTEXT NOT NULL, updated_at DATETIME NOT NULL
@@ -51,6 +57,19 @@ def ensure_jobs():
             lease_version BIGINT NOT NULL DEFAULT 0, lease_expires_at DATETIME NULL,
             INDEX idx_lease_expiry (lease_expires_at)
         ) CHARACTER SET utf8mb4""")
+
+
+def _utc_iso(value):
+    if value is None:
+        return None
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+    text = str(value).strip()
+    if not text:
+        return None
+    if "T" not in text and " " in text:
+        text = text.replace(" ", "T", 1)
+    return text if text.endswith("Z") or "+" in text[10:] else f"{text}Z"
 
 
 def read_checkpoint(plan_id, input_hash):
@@ -94,7 +113,9 @@ def read_job(plan_id):
         cur.execute("SELECT * FROM planning_jobs WHERE plan_id=%s", (plan_id,))
         row = cur.fetchone()
         if row:
-            row["updated_at"] = str(row["updated_at"])
+            updated = _utc_iso(row.get("updated_at")) or ""
+            row["updated_at"] = updated
+            row["created_at"] = _utc_iso(row.get("created_at")) or updated
         return row
 
 
@@ -118,9 +139,12 @@ def create_job(plan_id, payload, *, retry=False):
         else:
             cur.execute("DELETE FROM planning_job_checkpoints WHERE plan_id=%s", (plan_id,))
         job_id = uuid4().hex
-        cur.execute("""INSERT INTO planning_jobs VALUES (%s,%s,%s,'queued','queued','',UTC_TIMESTAMP())
+        cur.execute("""INSERT INTO planning_jobs
+            (plan_id,job_id,input_hash,status,stage,error,created_at,updated_at)
+            VALUES (%s,%s,%s,'queued','queued','',UTC_TIMESTAMP(),UTC_TIMESTAMP())
             ON DUPLICATE KEY UPDATE job_id=VALUES(job_id), input_hash=VALUES(input_hash),
-            status='queued',stage='queued',error='',updated_at=UTC_TIMESTAMP()""", (plan_id, job_id, digest))
+            status='queued',stage='queued',error='',
+            created_at=UTC_TIMESTAMP(),updated_at=UTC_TIMESTAMP()""", (plan_id, job_id, digest))
         cur.execute("""INSERT INTO planning_job_leases
             (plan_id,job_id,plan_json,payload_json,retry_requested,worker_id,lease_version,lease_expires_at)
             VALUES (%s,%s,%s,%s,%s,NULL,0,NULL) ON DUPLICATE KEY UPDATE

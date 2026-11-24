@@ -49,12 +49,13 @@ def execute_job(plan_id, job_id, plan, payload, *, retry=False, lease=None):
         checkpoint = {**state, "plan": {**current, "routes": compact_routes(current.get("routes") or [])},
                                                 "payload": {}, "resume_stage": following,
                                                 "schema_version": CHECKPOINT_SCHEMA_VERSION}
+        active_stage = stage if following == "done" else following
         if lease is None:
             store.save_checkpoint(plan_id, digest, checkpoint)
-            store.update_job(plan_id, job_id, "running", stage)
+            store.update_job(plan_id, job_id, "running", active_stage)
         else:
             store.save_checkpoint(plan_id, digest, checkpoint, job_id=job_id, lease=lease)
-            store.update_job(plan_id, job_id, "running", stage, lease=lease)
+            store.update_job(plan_id, job_id, "running", active_stage, lease=lease)
     try:
         resume = store.read_checkpoint(plan_id, digest) if retry else None
         if resume and resume.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
@@ -65,7 +66,8 @@ def execute_job(plan_id, job_id, plan, payload, *, retry=False, lease=None):
                 resume["format_attempts"] = 0
             logger.info("resuming plan_id=%s job_id=%s next=%s", plan_id, job_id, resume["resume_stage"])
         lease_arg = {'lease': lease} if lease is not None else {}
-        store.update_job(plan_id, job_id, "running", "starting", **lease_arg)
+        initial_stage = resume.get("resume_stage") if resume and resume.get("resume_stage") != "done" else "coordinator"
+        store.update_job(plan_id, job_id, "running", initial_stage, **lease_arg)
         token = generation_job_id.set(job_id)
         try:
             outcome = run_planning_action(plan, "generate_from_guide", payload,

@@ -41,6 +41,54 @@ class GuidedPlanningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             planning.create_draft({**form, "trip_days": 0}, "trip-2")
 
+    def test_optional_budget_defaults_to_zero_and_skips_overrun_warning(self):
+        form = {key: value for key, value in FORM.items() if key != "budget"}
+        plan = planning.create_draft(form, "trip-no-budget")
+        self.assertEqual(plan["budget"], 0.0)
+        plan["planning"]["stage"] = "review"
+        plan["budget_items"].append({"description": "已知费用", "amount": 100})
+        issues = {item["type"] for item in audit_plan(plan)["issues"]}
+        self.assertNotIn("budget_overrun", issues)
+
+    def test_list_plan_summaries_includes_dates_and_stage(self):
+        from service.storage import travel_db
+
+        fake_rows = [
+            {
+                "plan_id": "p1", "title": "杭州漫游", "destination": "杭州",
+                "start_date": "2026-11-06", "end_date": "2026-11-08",
+                "travelers": 2, "budget": 3500, "currency": "CNY",
+                "stage": "review",
+                "updated_at": "2026-11-01 10:00:00",
+            },
+            {
+                "plan_id": "p2", "title": "上海周末", "destination": "上海",
+                "start_date": "2026-12-01", "end_date": "2026-12-02",
+                "travelers": 1, "budget": 0, "currency": "CNY",
+                "stage": None,
+                "updated_at": "2026-11-01 09:00:00",
+            },
+        ]
+
+        class FakeCursor:
+            def execute(self, sql): pass
+            def fetchall(self): return fake_rows
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+
+        class FakeConn:
+            def cursor(self): return FakeCursor()
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+
+        with patch.object(travel_db, "ensure_schema"), patch.object(travel_db, "connect", return_value=FakeConn()):
+            plans, error = travel_db.list_plan_summaries()
+        self.assertIsNone(error)
+        self.assertEqual(plans[0]["start_date"], "2026-11-06")
+        self.assertEqual(plans[0]["end_date"], "2026-11-08")
+        self.assertEqual(plans[0]["stage"], "review")
+        self.assertEqual(plans[1]["stage"], "requirements")
+
     def test_candidates_are_stable_and_unpriced(self):
         plan = planning.create_draft(FORM, "trip-1")
         first = planning.build_candidates(plan)

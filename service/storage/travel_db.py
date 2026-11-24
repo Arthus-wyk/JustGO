@@ -333,6 +333,11 @@ def list_plan_summaries() -> tuple[list[dict[str, Any]] | None, dict[str, Any] |
                         travelers,
                         budget,
                         currency,
+                        IF(
+                            planning IS NOT NULL AND JSON_VALID(planning),
+                            JSON_UNQUOTE(JSON_EXTRACT(planning, '$.stage')),
+                            NULL
+                        ) AS stage,
                         updated_at
                     FROM travel_plans
                     ORDER BY updated_at DESC
@@ -342,11 +347,19 @@ def list_plan_summaries() -> tuple[list[dict[str, Any]] | None, dict[str, Any] |
     except Exception as exc:
         return None, database_error(exc)
 
+    def _plan_stage(row: dict[str, Any]) -> str:
+        stage = row.get("stage")
+        if isinstance(stage, str) and stage.strip():
+            return stage.strip()
+        return "requirements"
+
     plans = [
         {
             "plan_id": row["plan_id"],
             "title": row.get("title") or f"{row['destination']} 行程",
             "destination": row["destination"],
+            "start_date": normalize_scalar(row["start_date"]),
+            "end_date": normalize_scalar(row["end_date"]),
             "dates": (
                 f"{normalize_scalar(row['start_date'])} "
                 f"to {normalize_scalar(row['end_date'])}"
@@ -354,6 +367,7 @@ def list_plan_summaries() -> tuple[list[dict[str, Any]] | None, dict[str, Any] |
             "travelers": row["travelers"],
             "budget": normalize_scalar(row["budget"]),
             "currency": row["currency"],
+            "stage": _plan_stage(row),
             "updated_at": normalize_scalar(row["updated_at"]),
         }
         for row in rows

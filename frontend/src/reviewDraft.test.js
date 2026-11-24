@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyReviewEdit, lodgingCompletionOffer, overnightMismatch, previewSchedule, rebaseReviewAdditions } from './reviewDraft.js';
+import { applyReviewEdit, lodgingCompletionOffer, overnightMismatch, previewSchedule, rebaseReviewAdditions, resolveSavedItemId } from './reviewDraft.js';
 
 const plan = {
   budget: 1000,
@@ -96,4 +96,21 @@ test('changing a stay keeps route choices and the preview uses the daily departu
   assert.equal(items[0].time_of_day, '08:30');
   assert.equal(items[1].time_of_day, '09:00');
   assert.equal(items[2].time_of_day, '10:05');
+});
+
+test('resolveSavedItemId follows a movable stop whose item_id changed after cross-day reflow', () => {
+  const saved = {
+    itinerary: [
+      { item_id: 'guided-2-xihu', reference_id: 'xihu', day: 2, category: 'attraction' },
+    ],
+    planning: { unscheduled_items: [] },
+  };
+  assert.equal(
+    resolveSavedItemId(saved, { item_id: 'guided-1-xihu', reference_id: 'xihu', day: 2, category: 'attraction' }),
+    'guided-2-xihu'
+  );
+  assert.equal(
+    resolveSavedItemId(saved, { item_id: 'guided-1-missing', reference_id: 'missing', day: 1, category: 'attraction' }),
+    null
+  );
 });

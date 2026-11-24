@@ -186,6 +186,8 @@ def _save_choices(plan: dict, payload: dict) -> dict:
 
 
 def after_coordinator(state: PlanningState) -> str:
+    if state["action"] == "choose_candidates" and (state.get("payload") or {}).get("fast_guide"):
+        return "done"
     if (state["action"] == "review_changes" and state["plan"]["planning"].get("optimized_timetable")
             and all(operation["action"] in {"update_budget", "acknowledge_purchase"}
                     for operation in state["payload"]["operations"])):

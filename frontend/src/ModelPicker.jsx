@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useState } from "react";
 
-export default function ModelPicker({ api, model, onChange, disabled }) {
+export default function ModelPicker({ api, model, onChange, onError, disabled }) {
   const id = useId();
   const [models, setModels] = useState([]);
   const [error, setError] = useState("");
@@ -9,12 +9,17 @@ export default function ModelPicker({ api, model, onChange, disabled }) {
     api("/api/models", { signal: controller.signal }).then(result => {
       if (controller.signal.aborted) return;
       setModels(result.models);
+      setError("");
+      onError?.("");
       onChange(result.default);
     }).catch(cause => {
-      if (!controller.signal.aborted) setError(cause.message);
+      if (!controller.signal.aborted) {
+        setError(cause.message);
+        onError?.(cause.message);
+      }
     });
     return () => controller.abort();
-  }, [api, onChange]);
+  }, [api, onChange, onError]);
 
   return <div className="model-picker">
     <label htmlFor={id}>模型</label>

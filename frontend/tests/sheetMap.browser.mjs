@@ -74,12 +74,12 @@ try {
   const generating = page.waitForRequest(request => new URL(request.url()).pathname.endsWith('/roadbook'));
   await page.goto('http://travel.test/plans/lake/sheet');
   await generating;
-  await page.getByRole('status').filter({ hasText: '正在准备路书' }).waitFor();
-  assert.equal(await page.getByRole('heading', { name: '旅程总览' }).count(), 0);
+  await page.getByRole('heading', { name: '旅程总览' }).waitFor();
+  await page.getByRole('status').filter({ hasText: '正在撰写每日手账导语' }).waitFor();
   releaseFailure();
   await page.getByRole('alert').filter({ hasText: '每日概述生成失败' }).waitFor();
-  assert.equal(await page.getByRole('heading', { name: '旅程总览' }).count(), 0);
-  await page.getByRole('button', { name: '重新读取' }).click();
+  assert.equal(await page.getByRole('heading', { name: '旅程总览' }).count(), 1);
+  await page.getByRole('button', { name: '重试导语' }).click();
   await page.getByText('沿湖走访北岸步道。').waitFor();
   await page.getByRole('button', { name: '查看第 2 天概述' }).press('Enter');
   await page.getByText('参观市立博物馆。').waitFor();

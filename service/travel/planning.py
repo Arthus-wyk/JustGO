@@ -65,7 +65,8 @@ def create_draft(form: dict[str, Any], plan_id: str) -> dict[str, Any]:
     travelers = form.get("travelers")
     if isinstance(travelers, bool) or not isinstance(travelers, int) or travelers < 1:
         raise ValueError("travelers must be a positive integer")
-    budget = _positive_money(form.get("budget"), "budget")
+    raw_budget = form.get("budget")
+    budget = 0.0 if raw_budget in (None, "") else _positive_money(raw_budget, "budget")
     if form.get("currency", "CNY") != "CNY":
         raise ValueError("Guided planning currently uses CNY only")
     daily_food = _positive_money(form.get("daily_food_per_person", 100), "daily_food_per_person")

@@ -57,3 +57,4 @@ data
 !/tests/test_review_mcp_runtime.py
 !/tests/test_review_mcp_workflow.py
 !/tests/test_planning_failover.py
+.uv-cache/

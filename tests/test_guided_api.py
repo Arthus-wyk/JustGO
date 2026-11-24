@@ -119,6 +119,23 @@ class GuidedApiTests(unittest.TestCase):
         self.assertEqual(sheet["budget"]["estimated_total"], before + 80)
         self.assertEqual(sheet["purchases"][0]["actual_total"], 80)
 
+    def test_fast_guide_choose_candidates_skips_unused_hotel_and_activity_searches(self):
+        plan_id = self.request("/api/plans/drafts", FORM)["plan"]["plan_id"]
+        self.request(f"/api/plans/{plan_id}/planning/candidates", {})
+        candidates = self.plans[plan_id]["planning"]["transport_candidates"]
+        with patch("agent.planning.implementations.candidates._hotel_places") as hotel_search, patch(
+            "agent.planning.implementations.candidates._activity_places"
+        ) as activity_search:
+            chosen = self.request(f"/api/plans/{plan_id}/planning/choose_candidates", {
+                "outbound": next(x["id"] for x in candidates if x["direction"] == "outbound"),
+                "return": next(x["id"] for x in candidates if x["direction"] == "return"),
+                "fast_guide": True,
+            })
+        hotel_search.assert_not_called()
+        activity_search.assert_not_called()
+        self.assertEqual(chosen["trace"], ["coordinator"])
+        self.assertEqual(chosen["plan"]["planning"]["stage"], "activities")
+
     def test_budget_repair_persists_and_returns_new_audit(self):
         plan_id = self.request("/api/plans/drafts", FORM)["plan"]["plan_id"]
         updated = self.request(f"/api/plans/{plan_id}/planning/update_budget", {"budget": 6000})

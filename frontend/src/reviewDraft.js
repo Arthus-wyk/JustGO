@@ -4,6 +4,16 @@ export function canSetDeparture(item) {
   return Boolean(item && (item.anchor_role === 'start' || isMovableStop(item)));
 }
 
+export function resolveSavedItemId(plan, item) {
+  const pool = [...(plan?.itinerary || []), ...(plan?.planning?.unscheduled_items || [])];
+  if (pool.some(entry => entry.item_id === item?.item_id)) return item.item_id;
+  if (item?.reference_id && isMovableStop(item)) {
+    const matched = pool.find(entry => entry.reference_id === item.reference_id && entry.category === item.category);
+    if (matched) return matched.item_id;
+  }
+  return null;
+}
+
 export function overnightMismatch(previous, first) {
   if (!previous || !first || previous.lodging_pending || first.lodging_pending) return false;
   const end = previous.arrival_location ?? previous.location;

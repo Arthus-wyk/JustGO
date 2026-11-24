@@ -21,7 +21,7 @@ try {
     await page.getByLabel(label, { exact: true }).fill(value);
   }
   await page.getByRole('button', { name: '创建行程，选择交通' }).click();
-  await page.getByRole('button', { name: '查询交通候选' }).click();
+  await page.locator('#transport-outbound').waitFor();
   for (const [label, direction] of [['去程', 'outbound'], ['返程', 'return']]) {
     await page.getByLabel(`${label}交通工具`).selectOption('train');
     await page.locator(`#transport-${direction}`).getByRole('radio').first().check();
