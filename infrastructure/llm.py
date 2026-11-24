@@ -9,6 +9,7 @@ import httpx
 import uuid
 from service.utils.runtime_log import record_event
 from service.utils.model_client import StructuredOutputError, decode_structured_output
+from observability import span
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Any, Awaitable, Callable
@@ -63,6 +64,8 @@ class NormalizedResponse:
     streamed: bool
     usage: dict[str, Any]
     finish_reason: str | None = None
+    usage_available: bool = False
+    usage_fields: frozenset[str] = frozenset()
 
 
 # ============================================================
@@ -209,6 +212,8 @@ def normalize_non_stream_response(
         model=model,
         streamed=False,
         usage=extract_usage_summary(response, model),
+        usage_available=bool(_model_usage_fields(response)),
+        usage_fields=_model_usage_fields(response),
         finish_reason=getattr(response, "finish_reason", None) or getattr(response, "done_reason", None),
     )
 
@@ -254,8 +259,18 @@ async def collect_stream_response(
         model=model,
         streamed=True,
         usage=extract_usage_summary(usage_source, model),
+        usage_available=bool(_model_usage_fields(usage_source)),
+        usage_fields=_model_usage_fields(usage_source),
         finish_reason=getattr(usage_source, "finish_reason", None) or getattr(usage_source, "done_reason", None),
     )
+
+
+def _model_usage_fields(response: Any) -> frozenset[str]:
+    fields = getattr(response, "usage_fields", None)
+    if fields is not None:
+        return frozenset(fields)
+    return frozenset(name for name, field in (("input", "prompt_eval_count"), ("output", "eval_count"))
+                     if getattr(response, field, None) is not None)
 
 
 def extract_usage_summary(response: Any, model: str) -> dict[str, Any]:
@@ -367,21 +382,22 @@ async def request_model_with_retry(
                 "maxOutputTokens": max_output_tokens,
             })
             if streaming_enabled:
-                stream = await ollama.chat(
-                    model=current_model,
-                    messages=current_messages,
-                    tools=tools,
-                    stream=True,
-                    options=options,
-                    **tool_options,
-                    **({"format": response_format} if response_format else {}),
-                )
-
-                response = await collect_stream_response(
-                    stream,
-                    current_model,
-                    onText=on_text,
-                )
+                with span("model_request", kind="generation", model=current_model, input=current_messages,
+                          metadata={"attempt": attempt, "stage": stage}) as observation:
+                    stream = await ollama.chat(
+                        model=current_model,
+                        messages=current_messages,
+                        tools=tools,
+                        stream=True,
+                        options=options,
+                        **tool_options,
+                        **({"format": response_format} if response_format else {}),
+                    )
+                    response = await collect_stream_response(stream, current_model, onText=on_text)
+                    usage = {name: response.usage[key] for name, key in (("input", "inputTokens"), ("output", "outputTokens"))
+                             if name in response.usage_fields}
+                    observation.update(output={"content": response.message.content, "tool_calls": response.message.tool_calls},
+                                       **({"usage_details": usage} if response.usage_available else {}))
 
             else:
                 raw_response = await ollama.chat(

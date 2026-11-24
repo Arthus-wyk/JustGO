@@ -3,6 +3,7 @@ from copy import deepcopy
 from typing import Any
 from agent.planning.schemas.state import PlanningState
 from agent.planning.runtime.agent_loop import GRAPH
+from observability import graph_config, span
 from service.utils.model_client import get_model, selected_model, validate_model
 
 def run_planning_action(plan: dict[str, Any], action: str, payload: dict[str, Any], progress=None, resume=None) -> PlanningState:
@@ -12,13 +13,18 @@ def run_planning_action(plan: dict[str, Any], action: str, payload: dict[str, An
     model = validate_model(payload["model"]) if "model" in payload else get_model()
     token = selected_model.set(model)
     try:
-        if progress is None:
-            return GRAPH.invoke(initial)
-        outcome = initial
-        for outcome in GRAPH.stream(initial, stream_mode="values"):
-            if outcome.get("trace") and (not resume or outcome["trace"] != resume.get("trace")):
-                progress(outcome["trace"][-1], outcome)
-        return outcome
+        with span("planning_agent", kind="agent", input=initial) as observation:
+            config = graph_config()
+            options = {"config": config} if config else {}
+            if progress is None:
+                outcome = GRAPH.invoke(initial, **options)
+            else:
+                outcome = initial
+                for outcome in GRAPH.stream(initial, stream_mode="values", **options):
+                    if outcome.get("trace") and (not resume or outcome["trace"] != resume.get("trace")):
+                        progress(outcome["trace"][-1], outcome)
+            observation.update(output=outcome)
+            return outcome
     finally:
         selected_model.reset(token)
 

@@ -21,32 +21,50 @@ from agent.planning.implementations.candidates import (
 from agent.planning.implementations.itinerary_nodes import prepare_draft, itinerary_agent, after_itinerary
 from agent.planning.implementations.routes import route_agent
 from agent.planning.implementations.schedule import schedule_agent, audit_agent, after_audit
+from observability import span
 
 def _logged_node(name, node):
     validator = NODE_OUTPUT_VALIDATORS[name]
 
     def run(state):
         from service.utils.request_log import context, log_error
+        try:
+            from langgraph.runtime import get_runtime
+            info = get_runtime().execution_info
+            attempt = info.node_attempt if info else 1
+        except Exception:
+            attempt = 1
         token = context.set({**context.get(), "stage": name, "job_id": generation_job_id.get(),
                              "plan_id": state.get("plan", {}).get("plan_id")})
         try:
-            update = node(deepcopy(state))
-            error = next(validator.iter_errors(update), None)
-            if error is not None:
-                field = ".".join(map(str, error.absolute_path)) or "$"
-                raise ValidationError(f"{name} 输出不符合 JSON Schema：{field} ({error.validator})")
-            # Reject Python values that cannot be safely saved in a JSON checkpoint.
-            try:
-                json.dumps(update, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError) as exc:
-                raise ValidationError("节点返回值无法序列化为 JSON") from exc
-            return update
+            with span("node_attempt", input=state, metadata={"stage": name, "attempt": attempt}) as observation:
+                update = node(deepcopy(state))
+                error = next(validator.iter_errors(update), None)
+                if error is not None:
+                    field = ".".join(map(str, error.absolute_path)) or "$"
+                    raise ValidationError(f"{name} 输出不符合 JSON Schema：{field} ({error.validator})")
+                # Reject Python values that cannot be safely saved in a JSON checkpoint.
+                try:
+                    json.dumps(update, ensure_ascii=False, allow_nan=False)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError("节点返回值无法序列化为 JSON") from exc
+                observation.update(output=update, metadata={"stage": name, "attempt": attempt, "status": "success"})
+                return update
         except Exception as exc:
             log_error(exc)
             raise
         finally:
             context.reset(token)
 
+    return run
+
+
+def _logged_route(name, route):
+    def run(state):
+        with span("graph_route", metadata={"stage": name}) as observation:
+            destination = route(state)
+            observation.update(metadata={"stage": name, "route": destination})
+            return destination
     return run
 
 
@@ -63,9 +81,9 @@ def build_planning_graph():
         "place_agent": place_agent, "prepare_draft": prepare_draft, "itinerary_agent": itinerary_agent,
     }.items():
         graph.add_node(name, _logged_node(name, node), retry_policy=retry)
-    graph.add_conditional_edges(START, lambda state: state.get("resume_stage", "coordinator"),
+    graph.add_conditional_edges(START, _logged_route("start", lambda state: state.get("resume_stage", "coordinator")),
         {name: name for name in ("coordinator", "generate_guide", "search_places", "default_choices", "prepare_draft", "itinerary_agent", "route_agent", "schedule_agent", "audit_agent")})
-    graph.add_conditional_edges("coordinator", after_coordinator, {
+    graph.add_conditional_edges("coordinator", _logged_route("coordinator", after_coordinator), {
         "transport_agent": "transport_agent", "guide_agent": "guide_agent",
         "activity_agent": "activity_agent", "route_agent": "route_agent",
         "audit_agent": "audit_agent", "done": END,
@@ -81,10 +99,10 @@ def build_planning_graph():
     graph.add_edge("activity_agent", "place_agent")
     graph.add_edge("place_agent", END)
     graph.add_edge("prepare_draft", "itinerary_agent")
-    graph.add_conditional_edges("itinerary_agent", after_itinerary, {"itinerary_agent": "itinerary_agent", "route_agent": "route_agent", "audit_agent": "audit_agent"})
+    graph.add_conditional_edges("itinerary_agent", _logged_route("itinerary_agent", after_itinerary), {"itinerary_agent": "itinerary_agent", "route_agent": "route_agent", "audit_agent": "audit_agent"})
     graph.add_edge("route_agent", "schedule_agent")
     graph.add_edge("schedule_agent", "audit_agent")
-    graph.add_conditional_edges("audit_agent", after_audit, {"itinerary_agent": "itinerary_agent", "done": END})
+    graph.add_conditional_edges("audit_agent", _logged_route("audit_agent", after_audit), {"itinerary_agent": "itinerary_agent", "done": END})
     return graph.compile()
 
 

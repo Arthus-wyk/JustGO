@@ -17,6 +17,7 @@ from agent.tools.schemas.outputs import ToolResult
 from service.utils.request_log import write_event
 from service.utils.runtime_log import record_event
 from agent.chat.review.tracing import agent_fields, trace_agent
+from observability import span
 
 
 def _tool_reply(result: ToolResult, fields: set[str]) -> str:
@@ -114,7 +115,10 @@ async def run_agent(
     tools = [] if final_only else registry.ollama_schemas()
     allowed = registry.names
     previous_invalid: set[str] = set()
-    with trace_agent(role), budget.active():
+    # 审核助手因向用户提问而暂停属于预期流程，显式标记为 waiting_user 而非错误。
+    with span(f"review_{role}_agent", kind="agent", input=messages, metadata={"role": role},
+              expected_exceptions=(ReviewPaused,), expected_status="waiting_user") as observation, \
+         trace_agent(role), budget.active():
         while True:
             # 向模型发起单次带预算管控的请求
             # 工具执行轮与最终 JSON 交付分开，避免供应商同时施加两种输出格式。
@@ -122,6 +126,7 @@ async def run_agent(
                                          schema=None if required_tool else schema, required_tool=required_tool)
             # 若模型本轮未发起任何工具调用，说明已得出最终交付结果，跳出循环直接返回
             if not turn.calls:
+                observation.update(output={"content": turn.content, "tool_calls": turn.calls})
                 return turn
             # [副作用]：在上下文末尾追加助手的 tool_calls 声明
             messages.append({"role": "assistant", "content": turn.content, "tool_calls": list(turn.calls)})

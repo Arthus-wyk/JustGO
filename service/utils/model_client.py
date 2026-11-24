@@ -74,6 +74,9 @@ def decode_structured_output(content: str | None, schema: dict, *, allow_repair:
     return payload, repaired
 
 
+from observability.model import observe_model_call
+
+
 class OllamaClient(AsyncClient):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -82,6 +85,7 @@ class OllamaClient(AsyncClient):
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    @observe_model_call
     async def chat(self, *, tool_choice=None, parallel_tool_calls=None, **kwargs):
         # Ollama lacks tool_choice; the caller must validate the returned invocation.
         schema = kwargs.get("format")
@@ -212,6 +216,8 @@ def response_chunk(message, usage=None):
     usage = usage or {}
     return SimpleNamespace(
         message=SimpleNamespace(role="assistant", content=message.get("content") or "", tool_calls=message.get("tool_calls") or []),
+        usage_available=any(usage.get(key) is not None for key in ("prompt_tokens", "completion_tokens")),
+        usage_fields=frozenset(name for name, key in (("input", "prompt_tokens"), ("output", "completion_tokens")) if usage.get(key) is not None),
         prompt_eval_count=usage.get("prompt_tokens", 0),
         eval_count=usage.get("completion_tokens", 0),
         cache_read_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
@@ -247,6 +253,7 @@ class OpenAICompatibleClient:
         self.transport = transport
         self.json_object_only = json_object_only
 
+    @observe_model_call
     async def chat(self, *, model, messages, tools, stream=False, options=None, format=None, tool_choice=None, parallel_tool_calls=None):
         if isinstance(format, dict):
             messages = structured_messages(messages, format)

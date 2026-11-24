@@ -1,10 +1,14 @@
 """Persistent generation jobs and atomic compare-before-commit on the plan row."""
 import json
+import logging
+import time
 from contextlib import contextmanager
 from functools import lru_cache
 from hashlib import sha256
 from uuid import uuid4
 from service.storage.travel_db import compact_routes, connect, ensure_schema, row_to_plan
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -55,8 +59,35 @@ def ensure_jobs():
             plan_json LONGTEXT NOT NULL, payload_json LONGTEXT NOT NULL,
             retry_requested BOOLEAN NOT NULL, worker_id CHAR(32) NULL,
             lease_version BIGINT NOT NULL DEFAULT 0, lease_expires_at DATETIME NULL,
+            trace_context TEXT NULL,
             INDEX idx_lease_expiry (lease_expires_at)
         ) CHARACTER SET utf8mb4""")
+        try:
+            cur.execute("SHOW COLUMNS FROM planning_job_leases LIKE 'trace_context'")
+            if cur.fetchone() is None:
+                cur.execute("ALTER TABLE planning_job_leases ADD COLUMN trace_context TEXT NULL")
+        except Exception:
+            logger.warning("Unable to enable persistent observability context")
+
+
+def _save_trace_context(cur, plan_id, job_id):
+    """Store trace context atomically with the lease without failing job creation."""
+    saved = False
+    try:
+        from observability.context import create_trace_context
+        carrier = create_trace_context()
+        cur.execute("SAVEPOINT observability_context")
+        saved = True
+        cur.execute("UPDATE planning_job_leases SET trace_context=%s WHERE plan_id=%s AND job_id=%s",
+                    (json.dumps({'job_id': job_id, 'carrier': carrier, 'queued_at': time.time()}), plan_id, job_id))
+        cur.execute("RELEASE SAVEPOINT observability_context")
+    except Exception:
+        if saved:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT observability_context")
+            except Exception:
+                pass
+        logger.warning("Unable to persist observability context")
 
 
 def _utc_iso(value):
@@ -152,6 +183,7 @@ def create_job(plan_id, payload, *, retry=False):
             retry_requested=VALUES(retry_requested),worker_id=NULL,lease_version=0,lease_expires_at=NULL""",
             (plan_id, job_id, json.dumps(plan, ensure_ascii=False, default=str),
              json.dumps(payload, ensure_ascii=False), retry))
+        _save_trace_context(cur, plan_id, job_id)
         return job_id, plan
 
 
@@ -192,7 +224,7 @@ def commit_result(plan_id, job_id, original, result, *, needs_input=None, lease=
 def claim_job(worker_id, lease_seconds=30):
     ensure_jobs()
     with transaction() as conn, conn.cursor() as cur:
-        cur.execute("""SELECT j.plan_id,j.job_id,l.plan_json,l.payload_json,l.retry_requested,l.lease_version
+        cur.execute("""SELECT l.*
             FROM planning_jobs j JOIN planning_job_leases l ON l.plan_id=j.plan_id AND l.job_id=j.job_id
             WHERE j.status='queued' OR (j.status='running' AND l.lease_expires_at<=UTC_TIMESTAMP())
             ORDER BY j.updated_at LIMIT 1 FOR UPDATE""")
@@ -205,9 +237,20 @@ def claim_job(worker_id, lease_seconds=30):
             (worker_id, version, lease_seconds, row['plan_id'], row['job_id']))
         cur.execute("UPDATE planning_jobs SET status='running',updated_at=UTC_TIMESTAMP() WHERE plan_id=%s AND job_id=%s",
                     (row['plan_id'], row['job_id']))
+        try:
+            stored_trace = json.loads(row.get('trace_context') or '{}')
+            matching = isinstance(stored_trace, dict) and stored_trace.get('job_id') == row['job_id']
+            carrier = stored_trace.get('carrier', {}) if matching else {}
+            queued_at = stored_trace.get('queued_at') if matching else None
+            if not isinstance(carrier, dict):
+                carrier = {}
+        except (TypeError, ValueError):
+            carrier = {}
+            queued_at = None
         return {'plan_id': row['plan_id'], 'job_id': row['job_id'], 'worker_id': worker_id,
                 'lease_version': version, 'plan': json.loads(row['plan_json']),
-                'payload': json.loads(row['payload_json']), 'retry': bool(row['retry_requested'])}
+                'payload': json.loads(row['payload_json']), 'retry': bool(row['retry_requested']),
+                'trace_context': carrier, 'trace_queued_at': queued_at}
 
 
 def renew_lease(lease, lease_seconds=30):

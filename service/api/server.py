@@ -9,6 +9,7 @@ import traceback
 import uuid
 import base64
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -37,6 +38,7 @@ from service.integrations.travel_amap import place_photo_url, retry_amap_call
 from service.mcp.server import amap_search_places
 from service.storage.travel_db import read_map_cache
 from service.utils.model_client import AVAILABLE_MODELS, create_model_client, validate_model
+from observability import flush as flush_observability
 
 
 def _public_plan(plan):
@@ -83,7 +85,14 @@ def _require_local_review(request: Request) -> None:
 
 
 def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_enabled: bool = False) -> FastAPI:
-    app = FastAPI(title="Travel Planner API", version="0.1")
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            flush_observability()
+
+    app = FastAPI(title="Travel Planner API", version="0.1", lifespan=lifespan)
     from service.api.request_logging import RequestLoggingMiddleware
     review = ReviewWorkflow(lambda: ModelAdapter(create_model_client(), model), get_plan) if review_enabled else None
 

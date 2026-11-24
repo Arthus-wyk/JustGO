@@ -18,16 +18,38 @@ from agent.tools.schemas.errors import ErrorCode, ToolRejected
 from agent.tools.schemas.inputs import ToolSpec
 from agent.tools.schemas.outputs import ToolResult, failure
 from service.storage.planning_jobs import PlanConflict
+from observability import span
 
 logger = logging.getLogger(__name__)
 
 
 class ToolExecutor:
-    def __init__(self, registry: ToolRegistry) -> None:
+    def __init__(self, registry: ToolRegistry, *, record_observation: bool = True) -> None:
         self.registry = registry
+        self.record_observation = record_observation
 
     async def execute(self, name: str, arguments: dict, context: ToolContext, *,
                       allowed: set[str], timeout_seconds: float | None = 60) -> ToolResult:
+        if not self.record_observation:
+            return await self._execute(name, arguments, context, allowed=allowed, timeout_seconds=timeout_seconds)
+        observed_name = name if name in allowed and name in self.registry.names else "unknown_tool"
+        with span(observed_name, kind="tool", input=arguments) as observation:
+            result = await self._execute(name, arguments, context, allowed=allowed,
+                                         timeout_seconds=timeout_seconds)
+            try:
+                reason = result.error.details.get("reason") if result.error else None
+                code = result.error.code.value if result.error else None
+                observation.update(output=result.to_dict(), metadata={
+                    "status": result.status, "error_code": code,
+                    "permission": "denied" if reason == "permission_denied" else "passed" if reason != "unknown_tool" else "unknown",
+                    "validation": "failed" if reason == "validation_error" else "passed" if reason not in {"unknown_tool", "permission_denied"} else "not_checked",
+                }, **({"level": "ERROR", "status_message": code} if result.status == "error" else {}))
+            except Exception:
+                logger.warning("Unable to prepare tool observability data")
+            return result
+
+    async def _execute(self, name: str, arguments: dict, context: ToolContext, *,
+                       allowed: set[str], timeout_seconds: float | None) -> ToolResult:
         if name not in allowed or name not in self.registry.names:
             return failure(name, ErrorCode.NOT_FOUND, "Unknown or unavailable tool.", details={"reason": "unknown_tool"})
         spec = self.registry.get(name)
@@ -56,7 +78,10 @@ class ToolExecutor:
         for attempt in range(len(RETRY_DELAYS) + 1):
             remaining = deadline - clock() if deadline is not None else None
             try:
-                result = await asyncio.wait_for(invoke(spec, arguments, context), remaining)
+                with span("tool_attempt", metadata={"attempt": attempt + 1}) as observation:
+                    result = await asyncio.wait_for(invoke(spec, arguments, context), remaining)
+                    observation.update(metadata={"attempt": attempt + 1, "status": result.status,
+                                                 "error_code": result.error.code.value if result.error else None})
             except asyncio.TimeoutError:
                 # A cancelled MCP request may have synchronous I/O still running.
                 reason = "DEADLINE_EXCEEDED" if spec.replay_safe else "REPLAY_UNSAFE"

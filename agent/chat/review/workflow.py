@@ -31,6 +31,7 @@ from agent.chat.review.prompts import PARENT_PROMPT
 from agent.chat.review.tracing import finish_review_trace, review_trace
 from service.storage.planning_jobs import fingerprint
 from service.utils.request_log import write_event
+from observability import span
 
 class ReviewWorkflow:
     def __init__(
@@ -52,9 +53,15 @@ class ReviewWorkflow:
 
     async def message(self, actor: str, plan_id: str, payload: dict | ReviewMessage) -> dict:
         request = ReviewMessage.model_validate(payload)
-        with review_trace(actor, plan_id, request.conversation_id, request.text) as trace:
-            result = await self._message(actor, plan_id, request)
-            finish_review_trace(trace, result)
+        with span("review_agent", kind="agent", input=request.model_dump(mode="json"),
+                  metadata={"plan_id": plan_id}) as observation:
+            with review_trace(actor, plan_id, request.conversation_id, request.text) as trace:
+                result = await self._message(actor, plan_id, request)
+                finish_review_trace(trace, result)
+            failed = result.get("status") == "failed"
+            observation.update(output=result, metadata={"plan_id": plan_id, "status": result.get("status"),
+                                                        "error_code": result.get("error")},
+                               **({"level": "ERROR", "status_message": result.get("error") or "failed"} if failed else {}))
             return result
 
     async def _message(self, actor: str, plan_id: str, payload: dict | ReviewMessage) -> dict:

@@ -136,6 +136,8 @@ AMAP_TIMEOUT_SECONDS=10
 
 也支持通过 `LLM_PROVIDER`、`LLM_BASE_URL`、`LLM_API_KEY` 配置其他受支持的服务。模型在网页生成界面选择；可选项以运行时 `/api/models` 返回为准。环境变量优先于 `.env` 中对应的配置。请勿提交密钥。
 
+Langfuse 可观测性默认关闭；测试配置、采集范围及当前限制见[可观测性说明](docs/observability.md)。
+
 在启动后端的 PowerShell 窗口中设置数据库连接：
 
 ```powershell
