@@ -17,13 +17,20 @@ from random import uniform
 from threading import Lock
 from time import monotonic, perf_counter, sleep
 from uuid import uuid4
+from service.utils.replay_hooks import amap_interceptor, fast_retry_sleep
 from service.utils.request_log import write_event, log_error, body_value
 
+from service import config
 from service.config import AMAP_API_KEY, AMAP_TIMEOUT_SECONDS
 from service.storage.travel_db import read_map_cache, write_map_cache
 
 logger = logging.getLogger(__name__)
 review_map_reserve: ContextVar[Callable[[], float] | None] = ContextVar("review_map_reserve", default=None)
+
+
+def amap_available() -> bool:
+    """Return True when a live AMap key is configured or an offline replay stub is active."""
+    return bool(config.AMAP_API_KEY) or amap_interceptor.get() is not None
 
 
 class _NoMapRedirect(urllib.request.HTTPRedirectHandler):
@@ -100,7 +107,8 @@ def retry_amap_call(call, *args, **kwargs):
             last_attempt = 2 if code in QPS_CODES | {"10016"} or status == 429 else 1
             if result.get("success") or not transient or attempt >= last_attempt or (retry_after or 0) > 2:
                 return result
-        sleep(max(retry_after or 0, (0.5, 1.5)[attempt] + uniform(0, 0.2)))
+        if not fast_retry_sleep.get():
+            sleep(max(retry_after or 0, (0.5, 1.5)[attempt] + uniform(0, 0.2)))
 
 
 def _wait_for_amap(path):
@@ -142,6 +150,34 @@ def _record_amap_limit(path, error):
 
 def request_amap(path: str, params: dict, image: bool = False, *, keep_cached: bool = False, refresh: bool = False):
     key = cache_key(path, params)
+    interceptor = amap_interceptor.get()
+    if interceptor is not None and getattr(interceptor, "is_replay", False):
+        reserve = review_map_reserve.get()
+        if reserve is not None:
+            reserve()
+        return interceptor.replay_amap(
+            path, params, image=image, cache_key=key, keep_cached=keep_cached, refresh=refresh,
+        )
+    if interceptor is not None and getattr(interceptor, "is_record", False):
+        return interceptor.record_amap(
+            lambda: _request_amap_live(path, params, key, image=image, keep_cached=keep_cached, refresh=refresh),
+            path=path,
+            params=params,
+            image=image,
+            cache_key=key,
+        )
+    return _request_amap_live(path, params, key, image=image, keep_cached=keep_cached, refresh=refresh)
+
+
+def _request_amap_live(
+    path: str,
+    params: dict,
+    key: str,
+    *,
+    image: bool = False,
+    keep_cached: bool = False,
+    refresh: bool = False,
+):
     cached = None if refresh else read_map_cache(key, allow_expired=True) if keep_cached else read_map_cache(key)
     if cached is not None:
         return cached

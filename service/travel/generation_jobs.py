@@ -111,8 +111,43 @@ def execute_job(plan_id, job_id, plan, payload, *, retry=False, lease=None, _obs
         store.update_job(plan_id, job_id, "running", initial_stage, **lease_arg)
         token = generation_job_id.set(job_id)
         try:
-            outcome = run_planning_action(plan, "generate_from_guide", payload,
-                progress=progress, resume=resume)
+            import os
+            record_dir_raw = os.getenv("TRAVEL_REPLAY_RECORD_DIR", "").strip()
+            if record_dir_raw and resume is None:
+                from pathlib import Path as _Path
+                from evals.recorder import CassetteRecorder, save_recorded_cassette
+                from service.utils.replay_hooks import activate_replay_hooks
+
+                recorder = CassetteRecorder()
+
+                def _recording_progress(stage, state):
+                    recorder.record_checkpoint(f"after_{stage}", state)
+                    progress(stage, state)
+
+                with activate_replay_hooks(llm=recorder, amap=recorder, ocr=recorder, deterministic=True):
+                    outcome = run_planning_action(plan, "generate_from_guide", payload,
+                        progress=_recording_progress, resume=resume)
+                try:
+                    cassette = recorder.build_cassette(
+                        case_id=f"job_{job_id}",
+                        workflow="planning",
+                        initial_input={"action": "generate_from_guide", "plan": plan, "payload": payload},
+                        baseline_outcome={
+                            "status": "completed",
+                            "plan": outcome["plan"],
+                            "audit": outcome.get("audit"),
+                            "trace": outcome.get("trace", []),
+                            "attempts": int(outcome.get("attempts") or 0),
+                            "revision_attempts": int(outcome.get("revision_attempts") or 0),
+                        },
+                        metadata={"plan_id": plan_id, "job_id": job_id},
+                    )
+                    save_recorded_cassette(cassette, _Path(record_dir_raw))
+                except Exception:
+                    logger.warning("Failed to save recorded replay cassette for job_id=%s", job_id)
+            else:
+                outcome = run_planning_action(plan, "generate_from_guide", payload,
+                    progress=progress, resume=resume)
         finally:
             generation_job_id.reset(token)
         store.commit_result(plan_id, job_id, plan, outcome["plan"], **lease_arg)

@@ -9,6 +9,7 @@ from agent.planning.implementations.itinerary import (
     generate_itinerary_proposal,
 )
 from service import config
+from service.integrations.travel_amap import amap_available
 from service.utils.model_client import get_model
 from service.travel.guide import GuideNeedsInput
 from service.travel.planning import build_activities, draft_itinerary
@@ -24,7 +25,7 @@ def prepare_draft(state: PlanningState) -> dict:
         raise ValueError("攻略文字最长20000字")
     if text != plan["planning"].get("guide_text", ""):
         plan = build_activities(plan, text)
-        if config.AMAP_API_KEY:
+        if amap_available():
             plan = locate_activities(plan)
     pending_ids = {x.get("reference_id") for x in plan["planning"].get("unscheduled_items", []) if x.get("manual_pending")}
     forced = []

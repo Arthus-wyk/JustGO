@@ -6,6 +6,7 @@ from service.storage.travel_db import get_plan
 from service.travel.itinerary_audit import audit_plan
 from service.travel.planning import update_legacy_activity_details, validate_budget
 from service.utils.model_client import validate_model
+from service.utils.replay_hooks import review_commit_interceptor
 
 
 REVIEW_ACTIONS = frozenset({"review_changes", "optimize_routes", "recalculate_routes", "confirm"})
@@ -81,8 +82,15 @@ def commit_review_preview(key: review_checkpoints.ReviewCommitKey, action: str, 
 def commit_review_changes(key: review_checkpoints.ReviewCommitKey, action: str, payload: dict,
                           updated: dict, response: dict, *, intent: review_undo.EditIntent | None = None) -> tuple[dict, dict]:
     """直接修改工具使用事务内读回快照，避免更新版本时混入其他并发写入。"""
-    receipt, saved = review_checkpoints.commit_review_changes(key, updated, response,
-                                                             budget_only=_budget_only(action, payload), intent=intent)
+    interceptor = review_commit_interceptor.get()
+    if interceptor is not None:
+        receipt, saved = interceptor(
+            key, action, payload, updated, response,
+            budget_only=_budget_only(action, payload), intent=intent,
+        )
+    else:
+        receipt, saved = review_checkpoints.commit_review_changes(key, updated, response,
+                                                                 budget_only=_budget_only(action, payload), intent=intent)
     if saved is None or planning_jobs.fingerprint(saved) != receipt["plan_version"]:
         raise planning_jobs.PlanConflict("已保存的行程又发生变化，请重新读取。")
     return receipt, saved

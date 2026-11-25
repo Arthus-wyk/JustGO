@@ -86,21 +86,29 @@ def split_guide_days(text: str) -> tuple[list[dict], str]:
 def recognize_guide(image_bytes: bytes) -> str:
     if not image_bytes or len(image_bytes) > 10 * 1024 * 1024:
         raise ValueError("Guide image must be between 1 byte and 10 MB")
-    from rapidocr_onnxruntime import RapidOCR
+    from service.utils.replay_hooks import ocr_interceptor
 
-    for attempt in range(1, 4):
-        try:
-            result, _ = RapidOCR()(image_bytes)
-            break
-        except Exception as exc:
-            if attempt == 3:
-                raise ValueError("Unable to recognize text in this image") from exc
-            from service.utils.request_log import log_error
-            log_error(exc, stage="guide_ocr", attempt=attempt)
-    lines = [str(item[1]).strip() for item in result or [] if len(item) >= 2 and str(item[1]).strip()]
-    if not lines:
-        raise ValueError("No readable text found in this image")
-    return "\n".join(lines)
+    def _run_ocr() -> str:
+        from rapidocr_onnxruntime import RapidOCR
+
+        for attempt in range(1, 4):
+            try:
+                result, _ = RapidOCR()(image_bytes)
+                break
+            except Exception as exc:
+                if attempt == 3:
+                    raise ValueError("Unable to recognize text in this image") from exc
+                from service.utils.request_log import log_error
+                log_error(exc, stage="guide_ocr", attempt=attempt)
+        lines = [str(item[1]).strip() for item in result or [] if len(item) >= 2 and str(item[1]).strip()]
+        if not lines:
+            raise ValueError("No readable text found in this image")
+        return "\n".join(lines)
+
+    interceptor = ocr_interceptor.get()
+    if interceptor is not None:
+        return interceptor.handle_ocr(image_bytes, _run_ocr)
+    return _run_ocr()
 
 
 def _skill_prompt() -> str:

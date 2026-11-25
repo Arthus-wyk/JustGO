@@ -39,6 +39,7 @@ from agent.tools.schemas.errors import ErrorCode, ToolRejected
 from agent.tools.schemas.outputs import ToolResult, failure
 from service.integrations.travel_amap import retry_amap_call, review_map_reserve, reverse_address_component
 from service.mcp.server import amap_compute_route, amap_search_places
+from service.utils.replay_hooks import new_place_ref
 from service.utils.request_log import context as request_context
 
 # 高德地图 POI 类别前缀映射表：用于过滤与用户需求品类不符的无关地点
@@ -197,7 +198,7 @@ async def search_named_place(request: NamedSearch, destination: str, ledger: Evi
         if not any(isinstance(kind, str) and kind.startswith(_CATEGORIES[request.category])
                    for kind in place.get("types") or ()):
             continue
-        ref = f"pl_{uuid4().hex}"
+        ref = new_place_ref(source)
         sources[ref] = source
         candidates.append({"place_id": ref, "name": name, "walk_minutes": None, **place_media(place)})
         if len(candidates) == 4:
@@ -359,7 +360,7 @@ class NearbySearch:
         if seconds is None or not 0 <= seconds <= max_walk_seconds:
             return
 
-        place_id = f"pl_{uuid4().hex}"
+        place_id = new_place_ref(upstream_id)
         self.sources[place_id] = upstream_id
         cost = place.get("cost_per_person")
         self.candidates[place_id] = {

@@ -53,11 +53,51 @@ class ReviewWorkflow:
 
     async def message(self, actor: str, plan_id: str, payload: dict | ReviewMessage) -> dict:
         request = ReviewMessage.model_validate(payload)
+        record_dir_raw = os.getenv("TRAVEL_REPLAY_RECORD_DIR", "").strip()
+        recorder = None
+        initial_plan_snapshot = None
+        if record_dir_raw:
+            from evals.recorder import CassetteRecorder
+            recorder = CassetteRecorder()
+            try:
+                initial_plan_snapshot = await self._plan(plan_id)
+            except Exception:
+                initial_plan_snapshot = None
         with span("review_agent", kind="agent", input=request.model_dump(mode="json"),
                   metadata={"plan_id": plan_id}) as observation:
             with review_trace(actor, plan_id, request.conversation_id, request.text) as trace:
-                result = await self._message(actor, plan_id, request)
+                if recorder is not None:
+                    from service.utils.replay_hooks import activate_replay_hooks
+                    with activate_replay_hooks(
+                        llm=recorder, amap=recorder, ocr=recorder, review_rewrite=recorder, deterministic=True,
+                    ):
+                        result = await self._message(actor, plan_id, request)
+                else:
+                    result = await self._message(actor, plan_id, request)
                 finish_review_trace(trace, result)
+            if recorder is not None and initial_plan_snapshot is not None:
+                try:
+                    from evals.recorder import save_recorded_cassette
+                    cassette = recorder.build_cassette(
+                        case_id=f"review_{result.get('run_id', request.message_id)}",
+                        workflow="review",
+                        initial_input={
+                            "actor": actor,
+                            "plan_id": plan_id,
+                            "conversation_id": request.conversation_id,
+                            "plan": initial_plan_snapshot,
+                            "turns": [{"message_id": request.message_id, "text": request.text}],
+                        },
+                        baseline_outcome={
+                            "status": "completed",
+                            "turns": [{"turn": 1, "rejected": False, "blocks_valid": True, "reply": result}],
+                            "usage": result.get("usage") or {},
+                        },
+                        metadata={"plan_id": plan_id, "run_id": result.get("run_id")},
+                    )
+                    save_recorded_cassette(cassette, Path(record_dir_raw))
+                except Exception:
+                    pass
             failed = result.get("status") == "failed"
             observation.update(output=result, metadata={"plan_id": plan_id, "status": result.get("status"),
                                                         "error_code": result.get("error")},

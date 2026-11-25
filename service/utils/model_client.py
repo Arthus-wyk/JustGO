@@ -12,6 +12,7 @@ from jsonschema import ValidationError, validate
 
 from service.config import get_env_or_dotenv as env
 from ollama import AsyncClient
+from service.utils.replay_hooks import llm_interceptor
 from service.utils.request_log import instrument_client, model_wire_policy
 
 logger = logging.getLogger(__name__)
@@ -88,9 +89,38 @@ class OllamaClient(AsyncClient):
     @observe_model_call
     async def chat(self, *, tool_choice=None, parallel_tool_calls=None, **kwargs):
         # Ollama lacks tool_choice; the caller must validate the returned invocation.
+        interceptor = llm_interceptor.get()
         schema = kwargs.get("format")
+        if interceptor is not None and getattr(interceptor, "is_replay", False):
+            policy = model_wire_policy.get()
+            if policy is not None:
+                policy.before_send()
+            replayed = await interceptor.replay_chat(
+                model=kwargs.get("model"),
+                messages=kwargs.get("messages") or [],
+                tools=kwargs.get("tools") or [],
+                format=schema,
+                tool_choice=tool_choice,
+                options=kwargs.get("options"),
+                stream=bool(kwargs.get("stream")),
+            )
+            return _replay_chat_response(replayed, model=kwargs.get("model", ""), format=schema, client_kind="ollama")
         if isinstance(schema, dict):
             kwargs["messages"] = structured_messages(kwargs["messages"], schema)
+        if interceptor is not None and getattr(interceptor, "is_record", False):
+            return await interceptor.record_chat(
+                lambda: self._live_chat(schema=schema, **kwargs),
+                model=kwargs.get("model"),
+                messages=kwargs.get("messages") or [],
+                tools=kwargs.get("tools") or [],
+                format=schema,
+                tool_choice=tool_choice,
+                options=kwargs.get("options"),
+                stream=bool(kwargs.get("stream")),
+            )
+        return await self._live_chat(schema=schema, **kwargs)
+
+    async def _live_chat(self, *, schema, **kwargs):
         response = await super().chat(**kwargs)
         if not isinstance(schema, dict):
             return response
@@ -144,7 +174,42 @@ def validate_model(model):
     return model
 
 
+def _replay_chat_response(replayed: dict, *, model: str, format, client_kind: str):
+    """Apply the same response validation and chunk normalization used on live provider payloads."""
+    if not isinstance(replayed, dict):
+        raise StructuredOutputError("invalid_model_response", "回放模型响应格式无效。")
+    message = {
+        "content": replayed.get("content") or "",
+        "tool_calls": replayed.get("tool_calls") or [],
+    }
+    if replayed.get("refusal"):
+        raise StructuredOutputError("model_refused", f"模型拒绝生成结果：{replayed['refusal']}")
+    finish_reason = replayed.get("finish_reason", "tool_calls" if message["tool_calls"] else "stop")
+    if finish_reason == "tool_calls" and not message.get("tool_calls"):
+        raise StructuredOutputError("invalid_tool_response", "模型声明工具调用但未返回调用内容。")
+    log_provider_data = model_wire_policy.get() is None
+    if finish_reason == "length" and (not log_provider_data or (isinstance(format, dict) and not message.get("tool_calls"))):
+        raise StructuredOutputError("truncated_output", "模型结构化结果被截断。")
+    if finish_reason == "content_filter":
+        raise StructuredOutputError("model_refused", f"模型响应未完整生成：{finish_reason}")
+    if finish_reason == "length":
+        raise ValueError(f"模型响应未完整生成：{finish_reason}")
+    validate_tool_calls(message.get("tool_calls") or [])
+    if isinstance(format, dict) and not message.get("tool_calls"):
+        parsed, repaired = decode_structured_output(message.get("content"), format, allow_repair=log_provider_data)
+        if repaired:
+            message = {**message, "content": json.dumps(parsed, ensure_ascii=False)}
+    result = response_chunk(message, replayed.get("usage"))
+    result.finish_reason = finish_reason
+    result.done_reason = finish_reason
+    result.message.reasoning_content = replayed.get("reasoning_content")
+    return result
+
+
 def create_model_client():
+    interceptor = llm_interceptor.get()
+    if interceptor is not None and getattr(interceptor, "is_replay", False):
+        return OpenAICompatibleClient("http://replay.local", "replay-token")
     provider = env("LLM_PROVIDER").strip().lower()
     if provider not in {"ollama", "openai", "openai-compatible", "deepseek", "qwen", "siliconflow"}:
         raise ValueError("LLM_PROVIDER must specify a supported provider")
@@ -255,6 +320,53 @@ class OpenAICompatibleClient:
 
     @observe_model_call
     async def chat(self, *, model, messages, tools, stream=False, options=None, format=None, tool_choice=None, parallel_tool_calls=None):
+        interceptor = llm_interceptor.get()
+        if interceptor is not None and getattr(interceptor, "is_replay", False):
+            policy = model_wire_policy.get()
+            if policy is not None:
+                policy.before_send()
+            replayed = await interceptor.replay_chat(
+                model=model,
+                messages=messages,
+                tools=tools,
+                format=format,
+                tool_choice=tool_choice,
+                options=options,
+                stream=stream,
+            )
+            return _replay_chat_response(replayed, model=model, format=format, client_kind="openai")
+        if interceptor is not None and getattr(interceptor, "is_record", False):
+            return await interceptor.record_chat(
+                lambda: self._live_chat(
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    stream=stream,
+                    options=options,
+                    format=format,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                ),
+                model=model,
+                messages=messages,
+                tools=tools,
+                format=format,
+                tool_choice=tool_choice,
+                options=options,
+                stream=stream,
+            )
+        return await self._live_chat(
+            model=model,
+            messages=messages,
+            tools=tools,
+            stream=stream,
+            options=options,
+            format=format,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+        )
+
+    async def _live_chat(self, *, model, messages, tools, stream=False, options=None, format=None, tool_choice=None, parallel_tool_calls=None):
         if isinstance(format, dict):
             messages = structured_messages(messages, format)
         payload = {"model": model, "messages": openai_messages(messages), "stream": stream, "temperature": (options or {}).get("temperature", 0)}

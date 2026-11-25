@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import partial
 from math import isfinite
 from service import config
-from service.integrations.travel_amap import retry_amap_call
+from service.integrations.travel_amap import amap_available, retry_amap_call
 from service.mcp.server import amap_compute_route
 from service.travel.parallel import ordered_parallel
 from service.travel.itinerary_audit import is_main_meal, meal_types
@@ -28,7 +28,7 @@ def _resolve_route(route, origin, destination, action):
     origin_poi = (origin.get("place") or {}).get("place_id")
     if origin_poi and origin_poi == (destination.get("place") or {}).get("place_id") and route["origin"] == route["destination"]:
         return {**route, "duration_minutes": 0, "source": "same_place", "legs": []}
-    if not config.AMAP_API_KEY:
+    if not amap_available():
         return route
 
     def waypoint(item, arriving=False):
@@ -106,7 +106,7 @@ def route_agent(state: PlanningState) -> dict:
     action = state["action"]
     types = meal_types(plan)
     explicit = action == "optimize_routes"
-    if explicit or (config.AMAP_API_KEY and action == "generate_from_guide"
+    if explicit or (amap_available() and action == "generate_from_guide"
                     and any(is_main_meal(item, types) for item in plan["itinerary"])):
         old = {(r["origin_item_id"], r["destination_item_id"]): r for r in plan["routes"]}
 
@@ -118,7 +118,7 @@ def route_agent(state: PlanningState) -> dict:
                 route.update(mode_locked=True, travel_mode=previous["travel_mode"])
             return _resolve_route(route, origin, destination, "optimize_routes" if explicit else action)
 
-        if config.AMAP_API_KEY:
+        if amap_available():
             optimized, message = optimize_itinerary(plan, candidate)
         else:
             optimized, message = None, "未配置高德地图，无法验证候选路线，已保留原行程。"

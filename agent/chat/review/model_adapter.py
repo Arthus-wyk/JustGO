@@ -44,6 +44,7 @@ from ollama import ResponseError
 from service.utils.model_client import (
     OllamaClient, OpenAICompatibleClient, StructuredOutputError, decode_structured_output, structured_messages,
 )
+from service.utils.replay_hooks import fast_retry_sleep
 from service.utils.request_log import ModelWirePolicy, context as request_context, model_wire_policy
 from service.utils.runtime_log import record_event
 from agent.chat.review.tracing import agent_fields
@@ -443,8 +444,8 @@ class ModelAdapter:
                 # [副作用]：向上下文追加纠错提示消息
                 if action == "correct":
                     messages = [*messages, {"role": "system", "content": feedback}]
-                # 若存在 Retry-After 等待时间，按要求异步休眠
-                if delay:
+                # 若存在 Retry-After 等待时间，按要求异步休眠（回放模式下跳过真实等待）
+                if delay and not fast_retry_sleep.get():
                     await asyncio.sleep(delay)
 
     def _normalize(self, response, schema: dict | None, request_number: int) -> ModelTurn:

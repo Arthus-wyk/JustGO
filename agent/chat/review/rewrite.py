@@ -10,6 +10,7 @@ from agent.chat.review.model_adapter import ModelAdapter, RunBudget
 from agent.tools.context import ToolContext
 from agent.tools.registry import ToolRegistry
 from agent.tools.schemas.inputs import ToolInput
+from service.utils.replay_hooks import review_rewrite_interceptor
 
 
 class SubTaskIntent(ToolInput):
@@ -79,14 +80,20 @@ async def rewrite_user_intent(
         },
         *dialogue,
     ]
-    answer = await run_agent(
-        adapter,
-        "rewriter",
-        messages,
-        ToolRegistry([]),
-        ToolContext(actor_id="system"),
-        budget,
-        schema=RewrittenPlan.model_json_schema(),
-        final_only=True,
-    )
-    return RewrittenPlan.model_validate_json(answer.content)
+    async def _run_live() -> RewrittenPlan:
+        answer = await run_agent(
+            adapter,
+            "rewriter",
+            messages,
+            ToolRegistry([]),
+            ToolContext(actor_id="system"),
+            budget,
+            schema=RewrittenPlan.model_json_schema(),
+            final_only=True,
+        )
+        return RewrittenPlan.model_validate_json(answer.content)
+
+    interceptor = review_rewrite_interceptor.get()
+    if interceptor is not None:
+        return await interceptor.handle_rewrite(dialogue, plan, budget, _run_live)
+    return await _run_live()
