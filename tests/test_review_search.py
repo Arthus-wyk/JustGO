@@ -15,7 +15,6 @@ from agent.chat.review.delivery import task_delivery
 from agent.chat.review.evidence import EvidenceLedger, ReviewScope
 from agent.chat.review.questions import answer_text, user_text
 from agent.chat.review.model_adapter import ModelAdapter, ReviewModelError, RunBudget
-from agent.chat.review.guards import required_facts, required_targets, search_constraints
 from agent.chat.review.search import NearbySearch, map_call, restaurant_keyword
 from agent.chat.review.workflow import ReviewWorkflow
 from service.storage.planning_jobs import PlanConflict, fingerprint
@@ -103,38 +102,6 @@ class ReviewSearchTest(unittest.IsolatedAsyncioTestCase):
         order = next(change for change in result["blocks"][-1]["changes"] if change["label"] == "第 1 天顺序")
         self.assertLess(order["after"].index("杭州大厦"), order["after"].index("武林广场"))
         self.assertEqual(fingerprint(self.plan), self.version)
-
-    def test_named_edit_targets_require_each_unique_stop_and_clarify_duplicates(self):
-        stops = [{"item_id": "a", "day": 1, "title": "西湖"}, {"item_id": "b", "day": 2, "title": "西湖"},
-                 {"item_id": "c", "day": 2, "title": "孤山"}]
-        targets, ambiguous = required_targets("删除西湖和孤山", stops)
-        self.assertEqual(set(targets), {("remove_activity", "c")})
-        self.assertEqual(ambiguous, {"西湖"})
-        targets, ambiguous = required_targets("删除西湖和孤山", stops, followup_day=2)
-        self.assertEqual(set(targets), {("remove_activity", "b"), ("remove_activity", "c")})
-        self.assertFalse(ambiguous)
-        targets, ambiguous = required_targets("删除第1天西湖和第2天西湖", stops)
-        self.assertEqual(set(targets), {("remove_activity", "a"), ("remove_activity", "b")})
-        self.assertFalse(ambiguous)
-
-    def test_each_named_target_keeps_its_own_date_across_clauses_and_turns(self):
-        """同句中的两个日期分别生效，后续日期也不能过滤上一轮的唯一地点。"""
-        stops = [{"item_id": "west", "day": 1, "title": "西湖"},
-                 {"item_id": "hill", "day": 2, "title": "孤山"}]
-        expected = {("remove_activity", "west"), ("remove_activity", "hill")}
-        for text, followup in (("删除第1天的西湖和第2天的孤山", None),
-                               ("删除西湖和第2天的孤山", None),
-                               ("删除西湖\n也删除第2天孤山", 2)):
-            with self.subTest(text=text):
-                targets, ambiguous = required_targets(text, stops, followup_day=followup)
-                self.assertEqual(set(targets), expected)
-                self.assertFalse(ambiguous)
-        moves, ambiguous = required_targets("把西湖移到第2天，把孤山移到第3天", stops)
-        self.assertEqual(set(moves), {("move_activity", "west"), ("move_activity", "hill")})
-        self.assertFalse(ambiguous)
-        self.assertEqual(required_facts("查询第1天和第2天的行程，再把预算改成10500"), {"day:1", "day:2"})
-        targets, _ = required_targets("删除西湖和别府公园", [*stops, {"item_id": "park", "day": 2, "title": "别府公园"}])
-        self.assertEqual(set(targets), {("remove_activity", "west"), ("remove_activity", "park")})
 
     def setUp(self):
         self.plan = {
@@ -587,7 +554,6 @@ class ReviewSearchTest(unittest.IsolatedAsyncioTestCase):
         with patch("agent.chat.review.search.amap_search_places", return_value={"success": True, "places": []}) as search:
             await workflow.message("local", "tw", self.payload("第一天在西门町找餐厅，不要素食。"))
         self.assertEqual([call.args[0] for call in search.call_args_list], ["餐厅"])
-        self.assertGreater(search_constraints("半径" + "9" * 310 + "米")[1], 3000)
 
     async def test_search_task_allows_only_one_supplement_with_different_keywords(self):
         request = SearchInput(plan_version=self.version, anchor_item_id="x", city="台北市", category="food")

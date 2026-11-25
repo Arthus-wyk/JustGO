@@ -32,6 +32,27 @@ def base_plan():
 
 
 class GenerationTests(TestCase):
+    def test_guide_extraction_uses_selected_model_and_schema(self):
+        from service.travel.guide import GUIDE_SCHEMA, _extract_with_model
+        from service.utils.model_client import selected_model
+
+        class Client:
+            async def chat(self, **kwargs):
+                self.request = kwargs
+                return SimpleNamespace(message=SimpleNamespace(content='{"places": [], "constraints": []}', tool_calls=[]))
+
+        client = Client()
+        model = "zai-org/GLM-5.3-Flash"
+        token = selected_model.set(model)
+        try:
+            with patch("service.utils.model_client.create_model_client", return_value=client), \
+                 patch.dict("os.environ", {"LLM_PROVIDER": "siliconflow"}):
+                self.assertEqual(json.loads(_extract_with_model("西湖")), {"places": [], "constraints": []})
+        finally:
+            selected_model.reset(token)
+        self.assertEqual(client.request["model"], model)
+        self.assertEqual(client.request["format"], GUIDE_SCHEMA)
+
     def test_old_checkpoint_is_rebuilt(self):
         checkpoint = {"schema_version": 3, "resume_stage": "itinerary_agent"}
         with patch.object(planning_jobs, "read_checkpoint", return_value=checkpoint), patch.object(planning_jobs, "update_job"), patch.object(planning_jobs, "commit_result"), patch("service.travel.generation_jobs.run_planning_action", return_value={"plan": {"planning": {}}}) as run:

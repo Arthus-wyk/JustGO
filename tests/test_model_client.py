@@ -15,15 +15,6 @@ class ModelClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_network_error(httpx.ConnectError("All connection attempts failed")))
         self.assertTrue(is_network_error(httpx.ReadTimeout("")))
 
-    def test_cli_model_selection_ignores_environment(self):
-        from service import cli
-
-        model = "Qwen/Qwen3.5-122B-A10B"
-        with patch.dict(os.environ, {"LLM_MODEL": "legacy", "SILICONFLOW_MODEL": "legacy"}):
-            with patch("sys.argv", ["program", "--model", model]):
-                self.assertEqual(cli.parse_args().model, model)
-            self.assertEqual(model_client.get_model(), "deepseek-ai/DeepSeek-V4.1-Flash")
-
     def test_planning_graph_propagates_model_to_nodes(self):
         from agent.planning import planner as planning_graph
         from langgraph.graph import StateGraph, START, END

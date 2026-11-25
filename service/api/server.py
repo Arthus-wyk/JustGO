@@ -394,14 +394,38 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
 
     @app.post("/api/plans/{plan_id}/planning/{action}")
     def planning_action(plan_id: str, action: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """同步执行一次行程操作并保存。
+
+        规划页和审核页的按钮都打到这里：选交通、填攻略、改顺序、改交通、
+        优化路线、确认行程。耗时的攻略生成不走本接口，而由
+        ``POST /generation`` 写入任务，交给独立 Worker，避免把长请求堵在 HTTP 上。
+
+        ``action`` 决定规划图从协调节点进入哪条分支。本接口只负责三件
+        HTTP 层做得到、图节点做不到的事：
+
+        * 乐观并发。客户端带着上次读到的 ``plan_version`` 再提交。指纹对不上
+          就返回 409，让审核页重新读取，而不是用旧页面盖掉另一处刚保存的编辑。
+          指纹在保存事务里再比对一次，挡住读完到写入之间插入的并发修改。
+        * 审核阶段改走共享审核事务。拖拽、路线优化、确认和审核页上的交通复比
+          必须和路线助手看到同一份试算结果再落盘；初次规划的候选选择仍直接跑规划图。
+        * 本机路线助手的撤销关联。``edit_link`` 把这一次保存绑回某条助手编辑，
+          只为预算和地点详情记撤销卡片。关联对不上时仍保存修改，但明确告诉前端无法撤回。
+
+        ``include_version=true`` 时，响应带上保存后的指纹，供下一次提交继续做版本检查。
+        """
         plan, error = get_plan(plan_id)
         if error or plan is None:
             raise HTTPException(status_code=404, detail=(error or {}).get("message", "Plan not found"))
+        # 版本是整份计划的内容指纹，不是自增序号。字段顺序和数据库归一化都会改变它，
+        # 所以后面需要版本的路径会在写入后重新读取，再用读回的计划计算指纹。
         scope_version = planning_jobs.fingerprint(plan)
         if "plan_version" in payload and payload["plan_version"] != scope_version:
             raise HTTPException(status_code=409, detail="行程已更新，请重新读取行程。")
         intent = None
         undo_unavailable = False
+        # 只有审核页从路线助手打开的编辑才会带 edit_link。普通拖拽不走这段。
+        # 必须同时满足：动作是 review_changes、版本与当前计划一致、请求来自本机。
+        # 助手本身只在回环地址开启，撤销记录不能被转发后的外部请求伪造。
         if "edit_link" in payload:
             if action != "review_changes" or payload.get("plan_version") != scope_version:
                 raise HTTPException(status_code=409, detail="此编辑关联已失效。")
@@ -412,6 +436,8 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
                 raise HTTPException(status_code=422, detail="编辑关联格式无效。") from None
             edit_block = review.edit_block("local", plan_id, link.conversation_id, link.action_id, scope_version) if review else None
             kind = edit_block["edit_kind"] if edit_block else None
+            # 撤销只覆盖可精确还原的两类：整笔预算，或单个地点的详情字段。
+            # 顺序、交通和路线优化会牵动后续排程，不在这里发撤销卡片。
             operation = {"budget": "update_budget", "activity": "update_activity"}.get(kind)
             operations = payload.get("operations")
             if operation and (not isinstance(operations, list) or len(operations) != 1
@@ -422,6 +448,8 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
                 values = operations[0]["payload"]
                 activity_id = values.get("activity_id") if kind == "activity" else None
                 if kind == "activity":
+                    # 地点详情只允许停留、费用、门票和游玩提示。多出来的字段说明
+                    # 客户端改的已经不是当初关联的那次编辑，拒绝以免撤回到错误快照。
                     allowed_fields = {"activity_id", "duration_minutes", "estimated_cost", "ticket_required", "visit_tips"}
                     item_id = edit_block.get("item_id")
                     if (not isinstance(activity_id, str) or not activity_id or values.keys() - allowed_fields
@@ -430,8 +458,11 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
                         raise HTTPException(status_code=409, detail="关联地点或详情字段不符，请重新打开编辑。")
                 intent = review_undo.EditIntent(link.action_id, "local", link.conversation_id, scope_version, kind, activity_id)
             else:
+                # 关联过期或不是可撤销类型时，修改本身仍然有效，只是不能提供撤回。
                 undo_unavailable = True
-        # 审核页发起的交通复比走共享审核事务，初次规划仍按原候选流程保存。
+        # 审核中的修改先试算再按试算结果提交，保证落盘的就是用户刚看到的行程。
+        # 审核页重新比较交通也走这条，因为此时计划已在 review，不能再按初次选候选的方式覆盖。
+        # 规划页尚未进入审核时的 candidates 留在下面的规划图分支。
         if action in REVIEW_ACTIONS or (action == "candidates" and plan.get("planning", {}).get("stage") == "review"):
             try:
                 outcome = save_review_action(plan, action, payload, intent=intent) if intent else save_review_action(plan, action, payload)
@@ -442,14 +473,18 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
         else:
             outcome = run_planning_action(plan, action, payload)
             try:
+                # expected_version 让保存事务在行锁内再比一次指纹。试算期间若有另一处写入，这里失败而不是覆盖。
                 save_plan(outcome["plan"], expected_version=scope_version)
             except planning_jobs.PlanConflict as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             if include_version:
+                # 入库时会压缩路线等字段，内存里的计划指纹和库中不一致。
+                # 读回再计算版本，客户端下一笔请求才不会被自己的上一次保存误判为冲突。
                 saved, saved_error = get_plan(plan_id)
                 if saved_error or saved is None:
                     raise HTTPException(status_code=500, detail='修改已保存，但读取结果失败，请重新读取核实')
                 outcome['plan'] = saved
+        # 路线的腿和全部备选不返回给页面，只留时长、费用和是否成功，避免响应携带导航明细。
         response = {"success": True, "plan": _public_plan(outcome["plan"]), "trace": outcome["trace"]}
         if action in {'review_changes', 'optimize_routes'} or include_version:
             response["plan_version"] = planning_jobs.fingerprint(outcome["plan"])

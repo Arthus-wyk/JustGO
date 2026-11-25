@@ -12,9 +12,6 @@ from typing import Any
 
 import httpx
 
-from service.config import get_env_or_dotenv
-
-
 SKILL_PATH = Path(__file__).resolve().parents[2] / ".agents" / "skills" / "guide-recognition" / "SKILL.md"
 
 
@@ -120,10 +117,6 @@ def _extract_with_model(text: str, feedback: str = "", *, history=()) -> str:
 
     async def request() -> str:
         model = get_model()
-        siliconflow_glm = (
-            model == "zai-org/GLM-5.3-Flash"
-            and get_env_or_dotenv("LLM_PROVIDER").strip().lower() == "siliconflow"
-        )
         messages = [{"role": "system", "content": _skill_prompt() + "\nJSON Schema:\n" + json.dumps(GUIDE_SCHEMA, ensure_ascii=False)},
                     {"role": "user", "content": f"攻略原文：\n{text}"}]
         for output, reason in history:
@@ -135,19 +128,12 @@ def _extract_with_model(text: str, feedback: str = "", *, history=()) -> str:
         response = await asyncio.wait_for(create_model_client().chat(
             model=model,
             messages=messages,
-            tools=[], stream=False, format="json" if siliconflow_glm else GUIDE_SCHEMA,
+            tools=[], stream=False, format=GUIDE_SCHEMA,
         ), timeout=180)
         from jsonschema import ValidationError, validate
         content = response.message.content or ""
         if response.message.tool_calls:
             raise GuideOutputError("不得调用工具", content)
-        if siliconflow_glm and not content and getattr(response, "finish_reason", None) == "stop":
-            # This endpoint can put the completed JSON in the reasoning field.
-            reasoning = getattr(response.message, "reasoning_content", None)
-            if isinstance(reasoning, dict):
-                content = json.dumps(reasoning, ensure_ascii=False)
-            elif isinstance(reasoning, str):
-                content = reasoning
         try:
             validate(json.loads(content), GUIDE_SCHEMA)
         except (json.JSONDecodeError, ValidationError) as exc:
