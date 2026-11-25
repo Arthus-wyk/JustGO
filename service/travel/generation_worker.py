@@ -3,7 +3,7 @@ import logging
 import threading
 from uuid import uuid4
 
-from service.storage import planning_jobs
+from service.storage import generation_queue, planning_jobs
 from service.travel.generation_jobs import execute_claimed_job
 from observability import flush, span
 from observability.context import use_trace_context
@@ -42,7 +42,7 @@ def _run_worker_loop(stop, worker_id):
         try:
             lease = planning_jobs.claim_job(worker_id)
             if lease is None:
-                stop.wait(1)
+                generation_queue.wait_for_work(stop)
                 continue
             done = threading.Event()
             heartbeat = threading.Thread(target=_heartbeat, args=(lease, done), daemon=True)

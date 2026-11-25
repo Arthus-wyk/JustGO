@@ -166,6 +166,16 @@ def read_map_cache(cache_key: str, allow_expired: bool = False) -> Any | None:
     return json.loads(row["payload"]) if row else None
 
 
+def read_map_cache_with_lifetime(cache_key: str) -> tuple[Any | None, float]:
+    _ensure_map_cache()
+    with connect() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("""SELECT payload, TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), expires_at) AS remaining_us
+                              FROM map_api_cache WHERE cache_key=%s AND expires_at>UTC_TIMESTAMP(6)""", (cache_key,))
+            row = cursor.fetchone()
+    return (json.loads(row["payload"]), row["remaining_us"] / 1000000) if row else (None, 0)
+
+
 def write_map_cache(cache_key: str, payload: Any, ttl_seconds: int) -> None:
     with connect() as conn:
         with conn.cursor() as cursor:

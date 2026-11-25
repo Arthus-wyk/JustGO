@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from math import asinh, atan, degrees, isfinite, pi, radians, sinh, tan
+from time import monotonic
+from service.storage import poi_cache
 
 from service.mcp.server import amap_search_places
 
@@ -21,10 +23,34 @@ def has_coordinates(place: dict | None) -> bool:
 def lookup_review_place(poi_id: str) -> dict:
     if not isinstance(poi_id, str) or not poi_id.strip() or len(poi_id) > 100:
         raise ValueError("请选择搜索结果中的地点")
-    pois = request_amap("/v3/place/detail", {"id": poi_id, "extensions": "all"}).get("pois") or []
+    status, cached = poi_cache.read_poi_cache("detail", poi_id)
+    fields = {"place_id", "name", "address", "latitude", "longitude", "coordinate_system", "cityname",
+              "province", "citycode", "adcode", "rating", "cost_per_person", "user_rating_count",
+              "price_level", "business_status", "types", "amap_uri"}
+    if (status == "hit" and isinstance(cached, dict) and fields <= cached.keys()
+            and cached["place_id"] == poi_id and has_coordinates(cached)
+            and isinstance(cached["name"], str) and cached["name"].strip()
+            and isinstance(cached["address"], str)
+            and cached["coordinate_system"] == "GCJ-02"
+            and isinstance(cached["types"], list)
+            and all(isinstance(value, str) for value in cached["types"])
+            and isinstance(cached["amap_uri"], str)
+            and all(cached[key] is None or isinstance(cached[key], str)
+                    for key in ("cityname", "province", "citycode", "adcode"))
+            and all(cached[key] is None or (isinstance(cached[key], (int, float))
+                    and not isinstance(cached[key], bool) and isfinite(cached[key]))
+                    for key in ("rating", "cost_per_person"))
+            and all(cached[key] is None for key in ("user_rating_count", "price_level", "business_status"))):
+        return cached
+    expiry = []
+    kwargs = {"on_cache_lifetime": expiry.append} if status not in {"bypass", "error"} else {}
+    pois = request_amap("/v3/place/detail", {"id": poi_id, "extensions": "all"}, **kwargs).get("pois") or []
     try:
         place = place_summary(next(poi for poi in pois if poi.get("id") == poi_id))
         if has_coordinates(place) and isinstance(place["name"], str) and place["name"].strip():
+            if expiry:
+                ttl = min(poi_cache.cache_ttl("TRAVEL_POI_DETAIL_TTL_SECONDS", 86400), int(expiry[0] - monotonic()))
+                poi_cache.write_poi_cache("detail", poi_id, place, ttl_seconds=ttl)
             return place
     except (StopIteration, KeyError, ValueError, TypeError):
         pass

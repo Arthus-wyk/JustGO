@@ -79,6 +79,8 @@ flowchart TB
 
 高德请求使用 MySQL 缓存：POI、地理编码和静态地图缓存 30 天，路线缓存 24 小时；失败和空搜索结果不缓存。地图图片通过后端引用访问，不向前端暴露 Web 服务密钥。路线缓存可能滞后于实时路况。
 
+POI 照片链接和审核地点详情支持可选 Redis 缓存。安装依赖后，在 `.env` 中设置 `TRAVEL_POI_REDIS_ENABLED=1` 和 `TRAVEL_POI_REDIS_URL=redis://127.0.0.1:6379/0`，启动 API 和 Worker 前确保 Redis 可访问。托管 Redis 可使用 `rediss://` 并通过环境变量提供认证信息。其他设置见 `.env.example`。不同环境使用不同的 `TRAVEL_POI_REDIS_PREFIX`。关闭开关并重启进程即可回退到 MySQL 缓存。Redis 不可用时查询自动回退；照片 URL 的有效性由上游决定。
+
 ### 费用与推荐：说明依据，也说明不知道的部分
 
 [推荐评分](service/travel/recommendation_ranker.py) 综合评分、评价数量、价格档位、地点类别、营业状态和偏好关键词，返回分数、推荐理由与取舍。推荐候选与已排入行程的活动分开管理。
@@ -163,6 +165,20 @@ uv run python -m service.travel.generation_worker
 ```
 
 至少运行一个 Worker 才能处理攻略生成；需要故障接手时，在不同进程或机器运行至少两个 Worker，连接同一 MySQL。Worker 失联后约 30 秒可由其他 Worker 从最近阶段继续；正在执行的模型或地图请求可能重新调用并产生费用。MySQL 或外部服务不可用时任务不能保证立即继续。部署前请保护数据库中的攻略输入和图片；任务终止后会删除 Worker 输入记录。
+
+### Redis 生成队列
+
+攻略生成可使用 Redis 列表唤醒空闲 Worker。API 在 MySQL 提交新任务后推送一个信号。Worker 收到信号后仍通过 MySQL 领取任务，并使用现有租约和检查点恢复执行。信号只含固定标记，队列最多保留 64 条信号，空闲 60 秒后过期。Redis 正常时，Worker 每次阻塞等待最多 3 秒就重新查库。Redis 连接或读取失败后，Worker 等待 1 秒再查库。
+
+在 API 和所有生成 Worker 的 `.env` 中填入同一组配置并重启进程。已有本机 Redis 实例可以直接使用。不同环境用不同的前缀。
+
+```dotenv
+TRAVEL_GENERATION_QUEUE_ENABLED=1
+TRAVEL_GENERATION_QUEUE_REDIS_URL=redis://127.0.0.1:6379/0
+TRAVEL_GENERATION_QUEUE_PREFIX=travel-planner
+```
+
+默认关闭。将开关设为 `0` 并重启即可恢复原轮询。每个 Worker 同时处理一个生成任务。增加 Worker 数量前，先测量排队时间并核对模型和高德配额。队列作用于攻略生成，普通 HTTP 查询继续同步响应。
 
 升级时先停止所有旧版 API 进程并等待其后台生成任务退出，再启动新版 API 和 Worker；不要混用旧版进程和新版 Worker。旧版未完成任务会标记失败，需要重新提交。
 

@@ -32,7 +32,7 @@ from service.travel.itinerary_audit import audit_plan
 from service.travel.guide import split_guide_days
 from service.travel.planning import create_draft, itinerary_sheet
 from service.travel.map_planning import day_map, roadbook_map
-from service.storage import planning_jobs, review_undo
+from service.storage import generation_queue, planning_jobs, review_undo
 from service.travel.review import REVIEW_ACTIONS, save_review_action
 from service.integrations.travel_amap import place_photo_url, retry_amap_call
 from service.mcp.server import amap_search_places
@@ -385,7 +385,9 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
             raise ValueError("请上传攻略图片或填写攻略文字")
         if "model" in payload:
             validate_model(payload["model"])
-        job_id, _ = planning_jobs.create_job(plan_id, payload, retry=retry)
+        job_id, created_plan = planning_jobs.create_job(plan_id, payload, retry=retry)
+        if created_plan is not None:
+            generation_queue.notify_worker()
         return {"success": True, "job_id": job_id}
 
     @app.get("/api/plans/{plan_id}/generation")

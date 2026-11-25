@@ -22,7 +22,8 @@ from service.utils.request_log import write_event, log_error, body_value
 
 from service import config
 from service.config import AMAP_API_KEY, AMAP_TIMEOUT_SECONDS
-from service.storage.travel_db import read_map_cache, write_map_cache
+from service.storage.travel_db import read_map_cache, read_map_cache_with_lifetime, write_map_cache
+from service.storage import poi_cache
 
 logger = logging.getLogger(__name__)
 review_map_reserve: ContextVar[Callable[[], float] | None] = ContextVar("review_map_reserve", default=None)
@@ -148,7 +149,7 @@ def _record_amap_limit(path, error):
             _cooldowns[path] = (now + delay, now + delay + pacing, error)
 
 
-def request_amap(path: str, params: dict, image: bool = False, *, keep_cached: bool = False, refresh: bool = False):
+def request_amap(path: str, params: dict, image: bool = False, *, keep_cached: bool = False, refresh: bool = False, on_cache_lifetime=None):
     key = cache_key(path, params)
     interceptor = amap_interceptor.get()
     if interceptor is not None and getattr(interceptor, "is_replay", False):
@@ -166,7 +167,7 @@ def request_amap(path: str, params: dict, image: bool = False, *, keep_cached: b
             image=image,
             cache_key=key,
         )
-    return _request_amap_live(path, params, key, image=image, keep_cached=keep_cached, refresh=refresh)
+    return _request_amap_live(path, params, key, image=image, keep_cached=keep_cached, refresh=refresh, on_cache_lifetime=on_cache_lifetime)
 
 
 def _request_amap_live(
@@ -177,8 +178,15 @@ def _request_amap_live(
     image: bool = False,
     keep_cached: bool = False,
     refresh: bool = False,
+    on_cache_lifetime=None,
 ):
-    cached = None if refresh else read_map_cache(key, allow_expired=True) if keep_cached else read_map_cache(key)
+    if on_cache_lifetime is not None and not refresh and not keep_cached:
+        started = monotonic()
+        cached, remaining = read_map_cache_with_lifetime(key)
+        if cached is not None:
+            on_cache_lifetime(started + remaining)
+    else:
+        cached = None if refresh else read_map_cache(key, allow_expired=True) if keep_cached else read_map_cache(key)
     if cached is not None:
         return cached
     if not AMAP_API_KEY:
@@ -245,7 +253,11 @@ def _request_amap_live(
     route = data.get("route")
     nonempty = route.get("paths", route.get("transits")) if isinstance(route, dict) else data.get("pois", data.get("geocodes", [True]))
     if nonempty or keep_cached:
-        write_map_cache(key, data, 86400 if "/direction/" in path else 30 * 86400)
+        ttl = 86400 if "/direction/" in path else 30 * 86400
+        started = monotonic()
+        write_map_cache(key, data, ttl)
+        if on_cache_lifetime is not None:
+            on_cache_lifetime(started + ttl)
     return data
 
 
@@ -253,6 +265,9 @@ _photo_locks = tuple(Lock() for _ in range(32))
 
 
 def place_photo_url(poi_id: str) -> str | None:
+    status, cached = poi_cache.read_poi_cache("photo", poi_id)
+    if status == "hit" and isinstance(cached, str) and cached.startswith("https://"):
+        return cached
     with _photo_locks[hash(poi_id) % len(_photo_locks)]:
         data = request_amap("/v5/place/detail", {"id": poi_id, "show_fields": "photos"}, keep_cached=True)
     for poi in data.get("pois") or []:
@@ -261,6 +276,8 @@ def place_photo_url(poi_id: str) -> str | None:
         for photo in poi.get("photos") or []:
             url = photo.get("url")
             if isinstance(url, str) and url.startswith("https://"):
+                if status not in {"error", "bypass"}:
+                    poi_cache.write_poi_cache("photo", poi_id, url, ttl_seconds=poi_cache.cache_ttl("TRAVEL_POI_PHOTO_TTL_SECONDS", 3600))
                 return url
     return None
 
