@@ -48,7 +48,7 @@ flowchart TB
     Travel --> Storage[存储与仓储]
     Jobs --> Storage
     Storage --> MySQL[(MySQL)]
-    Review --> SQLite[(SQLite 审核检查点)]
+    Review --> Storage
 ```
 
 网页经 API 访问规划与审核能力；MCP 客户端通过独立的 stdio 入口使用工具。攻略生成由 API 写入任务，Worker 领取任务后执行规划图；领域服务负责路线、排程等规则，外部模型和地图结果需要校验。图中展示主要依赖，省略日志等横切能力。
@@ -93,9 +93,11 @@ POI 照片链接和审核地点详情支持可选 Redis 缓存。安装依赖后
 
 修改走 [共享审核服务](service/travel/review.py) 的试算、校验和保存流程，并通过版本化输入和检查点处理并发或过期状态；提供草稿决策、取消及撤销接口。模型适配层区分超时、服务不可用、协议错误、无效 JSON 和 Schema 错误，并对部分供应商不支持的参数进行受控降级和本地校验。支持的操作和交互以当前界面与实际工具返回为准。
 
+审核对话历史和待续答状态使用与行程相同的 MySQL 配置，首次访问时自动创建 `review_conversation_turns` 和 `review_waiting_runs`。升级后，审核助手从空的对话历史开始，旧 SQLite 对话和未完成的追问不导入。[审核对话存储](service/storage/review_conversations.py)
+
 ### MCP 与工具契约：同一套领域能力，多种入口
 
-[工具目录](agent/tools/catalog.py) 按旅行计划、日程、地图、推荐和偏好组织工具；[注册与执行](agent/tools/) 统一处理工具定义、范围、权限、JSON Schema 和结构化结果。MCP 传输成功不代表业务成功：工具错误和业务失败仍作为失败返回。工具元数据描述风险和副作用；当前不提供通用工具审批界面。
+[工具目录](agent/tools/catalog.py) 按旅行计划、日程、地图、推荐和结果验证组织工具；[注册与执行](agent/tools/) 统一处理工具定义、范围、权限、JSON Schema 和结构化结果。MCP 传输成功不代表业务成功：工具错误和业务失败仍作为失败返回。工具元数据描述风险和副作用；当前不提供通用工具审批界面。
 
 | 领域 | 能力 |
 | --- | --- |
@@ -103,9 +105,9 @@ POI 照片链接和审核地点详情支持可选 Redis 缓存。安装依赖后
 | 日程 | 增删改查、跨天移动、保存路线、协调及审计 |
 | 地图 | 地点与酒店搜索、地理编码、静态地图和路线计算 |
 | 推荐与预算 | 候选排序、保存与更新推荐、记录预算项 |
-| 偏好与验证 | 读写长期偏好、验证工具结果 |
+| 结果验证 | 核验工具返回是否支持宣称操作完成 |
 
-完整工具及输出契约见 [工具索引](docs/tool-index.md) 和 [工具输出契约](docs/tool-output-contracts.md)。长期偏好工具保留，普通聊天不会自动提取记忆。
+完整工具及输出契约见 [工具索引](docs/tool-index.md) 和 [工具输出契约](docs/tool-output-contracts.md)。
 
 ### 可观测性：从一次回答追到具体请求
 
@@ -247,6 +249,14 @@ docs/                   契约、设计、验证报告和项目问题笔记
 建议从 [Agent 目录说明](agent/README.md)、[规划图](agent/planning/runtime/agent_loop.py)、[审核工作流](agent/chat/review/workflow.py) 和 [工具目录](agent/tools/catalog.py) 开始阅读。仓库还包含独立的小红书文本与图片搜索接口，见 [接口实现](service/api/xiaohongshu.py)；它不是上述规划主链路的必要步骤。
 
 ## API 与验证
+
+计划路径以下均以 `/api/plans/{plan_id}` 为前缀。往返交通通过
+`POST /planning/transport-options/refresh` 和 `POST /planning/transport-options/select`
+分别刷新候选及保存选择。审核使用 `POST /review/changes` 批量保存，
+`POST /review/recalculate` 重算（`scope` 为 `routes` 或 `intercity_transport`），
+`POST /review/optimize` 优化，以及 `POST /review/confirm` 确认。
+已确认行程通过 `POST /purchases` 登记购买信息。
+原同步动作路径继续兼容，攻略生成统一通过 `POST /generation` 提交任务。
 
 主要入口包括 `GET /api/health`、`GET /api/models`、计划列表与详情、`POST /api/plans/{plan_id}/generation`、生成状态查询和 WebSocket 进度、规划操作、审核助手、行程单及本机运行日志。具体请求结构和约束以 [API 实现](service/api/server.py) 为准。
 

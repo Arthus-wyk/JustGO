@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import tempfile
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable
 
-from agent.chat.review.history import SQLiteConversationHistory
+from evals.review_store import OfflineReviewStore
 from agent.chat.review.model_adapter import ModelAdapter
 from agent.chat.review.output import public_blocks
 from agent.chat.review.workflow import ReviewWorkflow
@@ -337,81 +336,79 @@ async def _replay_review_async(
             )
         rewrite_hook = FrozenRewriteInterceptor(rewrites)
 
-    with tempfile.TemporaryDirectory(prefix="travel_eval_review_") as tmp_dir:
-        history_store = SQLiteConversationHistory(Path(tmp_dir) / "review_eval.sqlite3")
-        workflow = ReviewWorkflow(
-            adapter=lambda: ModelAdapter(create_model_client(), model, supports_required=supports_required),
-            load_plan=store.load_plan,
-            history_store=history_store,
-        )
-        actor = spec.get("actor", "eval-user")
-        plan_id = initial_plan["plan_id"]
-        conversation_id = spec.get("conversation_id", f"eval-conv-{cassette['case_id']}")
-        turns_out: list[dict[str, Any]] = []
-        total_usage = {"rounds": 0, "model_requests": 0, "tool_calls": 0, "map_requests": 0}
-        prev_run_id: str | None = None
-        prev_question_id: str | None = None
+    workflow = ReviewWorkflow(
+        adapter=lambda: ModelAdapter(create_model_client(), model, supports_required=supports_required),
+        load_plan=store.load_plan,
+        store=OfflineReviewStore(),
+    )
+    actor = spec.get("actor", "eval-user")
+    plan_id = initial_plan["plan_id"]
+    conversation_id = spec.get("conversation_id", f"eval-conv-{cassette['case_id']}")
+    turns_out: list[dict[str, Any]] = []
+    total_usage = {"rounds": 0, "model_requests": 0, "tool_calls": 0, "map_requests": 0}
+    prev_run_id: str | None = None
+    prev_question_id: str | None = None
 
-        with activate_replay_hooks(
-            llm=player,
-            amap=amap_hook,
-            ocr=player,
-            review_commit=store.commit,
-            review_rewrite=rewrite_hook,
-            deterministic=True,
-            fast_sleep=True,
-        ):
-            for idx, turn in enumerate(spec.get("turns") or (), 1):
-                turn_payload: dict[str, Any] = {
-                    "conversation_id": conversation_id,
-                    "message_id": turn.get("message_id") or f"eval-msg-{idx}",
-                    "plan_version": turn.get("force_plan_version") or fingerprint(store.plan),
-                    "text": turn.get("text", ""),
-                }
-                if turn.get("resume_run_id") == "__PREV_RUN_ID__" and prev_run_id:
-                    turn_payload["resume_run_id"] = prev_run_id
-                elif turn.get("resume_run_id"):
-                    turn_payload["resume_run_id"] = turn["resume_run_id"]
-                if turn.get("answer"):
-                    answer = deepcopy(turn["answer"])
-                    if answer.get("question_id") == "__PREV_QUESTION_ID__" and prev_question_id:
-                        answer["question_id"] = prev_question_id
-                    turn_payload["answer"] = answer
+    with activate_replay_hooks(
+        llm=player,
+        amap=amap_hook,
+        ocr=player,
+        review_commit=store.commit,
+        review_rewrite=rewrite_hook,
+        deterministic=True,
+        fast_sleep=True,
+    ):
+        for idx, turn in enumerate(spec.get("turns") or (), 1):
+            turn_payload: dict[str, Any] = {
+                "conversation_id": conversation_id,
+                "message_id": turn.get("message_id") or f"eval-msg-{idx}",
+                "plan_version": turn.get("force_plan_version") or fingerprint(store.plan),
+                "text": turn.get("text", ""),
+            }
+            if turn.get("resume_run_id") == "__PREV_RUN_ID__" and prev_run_id:
+                turn_payload["resume_run_id"] = prev_run_id
+            elif turn.get("resume_run_id"):
+                turn_payload["resume_run_id"] = turn["resume_run_id"]
+            if turn.get("answer"):
+                answer = deepcopy(turn["answer"])
+                if answer.get("question_id") == "__PREV_QUESTION_ID__" and prev_question_id:
+                    answer["question_id"] = prev_question_id
+                turn_payload["answer"] = answer
 
-                try:
-                    reply = await workflow.message(actor, plan_id, turn_payload)
-                except ValueError as exc:
-                    turns_out.append({"turn": idx, "rejected": True, "error": str(exc), "reply": None})
-                    continue
+            try:
+                reply = await workflow.message(actor, plan_id, turn_payload)
+            except ValueError as exc:
+                turns_out.append({"turn": idx, "rejected": True, "error": str(exc), "reply": None})
+                continue
 
-                # Validate public_blocks contract independently.
-                blocks_valid = True
-                try:
-                    public_blocks(reply.get("blocks") or [])
-                except Exception:
-                    blocks_valid = False
+            # Validate public_blocks contract independently.
+            blocks_valid = True
+            try:
+                public_blocks(reply.get("blocks") or [])
+            except Exception:
+                blocks_valid = False
 
-                prev_run_id = reply.get("run_id")
-                q_block = next((b for b in reply.get("blocks") or () if b.get("kind") == "question"), None)
-                if q_block:
-                    prev_question_id = q_block.get("question_id")
+            prev_run_id = reply.get("run_id")
+            q_block = next((b for b in reply.get("blocks") or () if b.get("kind") == "question"), None)
+            if q_block:
+                prev_question_id = q_block.get("question_id")
 
-                usage = reply.get("usage") or {}
-                for k in total_usage:
-                    total_usage[k] += int(usage.get(k) or 0)
+            usage = reply.get("usage") or {}
+            for k in total_usage:
+                total_usage[k] += int(usage.get(k) or 0)
 
-                turns_out.append({"turn": idx, "rejected": False, "blocks_valid": blocks_valid, "reply": reply})
+            turns_out.append({"turn": idx, "rejected": False, "blocks_valid": blocks_valid, "reply": reply})
 
-        final_plan = deepcopy(store.plan)
-        return {
-            "status": "completed",
-            "turns": turns_out,
-            "commit_results": [],
-            "final_plan": final_plan,
-            "final_audit": audit_plan(final_plan) if final_plan.get("itinerary") else None,
-            "commits": deepcopy(store.commits),
-            "usage": total_usage,
-        }
+    final_plan = deepcopy(store.plan)
+    return {
+        "status": "completed",
+        "turns": turns_out,
+        "commit_results": [],
+        "final_plan": final_plan,
+        "final_audit": audit_plan(final_plan) if final_plan.get("itinerary") else None,
+        "commits": deepcopy(store.commits),
+        "usage": total_usage,
+    }
 
 
 def replay_review_cassette(

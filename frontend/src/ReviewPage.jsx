@@ -271,7 +271,19 @@ export default function ReviewPage({ api, refreshPlans }) {
         }
       }
       if (name === "confirm") body.plan_version = savedVersion.current;
-      return api(`${path}/planning/${name}?include_version=true`, { method: "POST", body: JSON.stringify(body) });
+      const endpoints = {
+        review_changes: "review/changes",
+        optimize_routes: "review/optimize",
+        confirm: "review/confirm",
+        recalculate_routes: "review/recalculate",
+        candidates: plan?.planning?.stage === "review"
+          ? "review/recalculate"
+          : "planning/transport-options/refresh",
+      };
+      if (name === "recalculate_routes") body.scope = "routes";
+      if (name === "candidates" && endpoints.candidates === "review/recalculate") body.scope = "intercity_transport";
+      const endpoint = endpoints[name] ?? `planning/${name}`;
+      return api(`${path}/${endpoint}?include_version=true`, { method: "POST", body: JSON.stringify(body) });
     }
     try {
       let data;

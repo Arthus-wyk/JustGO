@@ -1,12 +1,11 @@
 import json
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from copy import deepcopy
 
 from agent.chat.review.workflow import ReviewWorkflow
-from agent.chat.review.history import SQLiteConversationHistory
+from evals.review_store import OfflineReviewStore
 from agent.chat.review.model_adapter import ModelTurn
 from service.storage.planning_jobs import fingerprint
 
@@ -38,14 +37,12 @@ VERSION = fingerprint(PLAN)
 
 class ReviewInteractionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.store = SQLiteConversationHistory(Path(self.temp.name)/'history.sqlite')
+        self.store = OfflineReviewStore()
         self.adapter = Adapter()
         self.plan = deepcopy(PLAN)
         self.workflow = self.make_workflow()
     def make_workflow(self):
-        return ReviewWorkflow(lambda: self.adapter, lambda _: (self.plan, None), history_store=self.store)
+        return ReviewWorkflow(lambda: self.adapter, lambda _: (self.plan, None), store=self.store)
     def request(self, **overrides):
         return {'conversation_id': 'chat', 'message_id': 'first', 'plan_version': VERSION, 'text': '核对预算', **overrides}
     async def pause(self):
@@ -104,7 +101,7 @@ class ReviewInteractionTest(unittest.IsolatedAsyncioTestCase):
             await self.workflow.message('owner', 'plan', self.answer(reply))
     async def test_expiry_is_terminal_without_model_calls(self):
         reply = await self.pause()
-        with patch('agent.chat.review.checkpoints.time', return_value=10**12):
+        with patch('evals.review_store.time', return_value=10**12):
             status = await self.workflow.status('owner', 'plan', 'chat')
         self.assertEqual(status['status'], 'expired')
         with self.assertRaises(ValueError):
@@ -190,19 +187,17 @@ class PublicBlocksTest(unittest.TestCase):
                 public_blocks([block])
 
     def test_late_completion_cannot_overwrite_new_run(self):
-        from agent.chat.review.checkpoints import SQLiteReviewCheckpoints
         from agent.chat.review.runtime import ReviewRun
-        with tempfile.TemporaryDirectory() as folder:
-            store = SQLiteReviewCheckpoints(str(Path(folder)/'state.sqlite'))
-            key = ('owner', 'plan', 'chat')
-            first, second = ReviewRun(VERSION), ReviewRun(VERSION)
-            store.start(key, first, 'first', 'digest')
-            with patch('agent.chat.review.checkpoints.time', return_value=10**12):
-                store.get(key)
-                store.start(key, second, 'second', 'digest')
-            with self.assertRaisesRegex(ValueError, 'REVIEW_RUN_CONFLICT'):
-                store.save(key, first, {'status': 'done', 'blocks': []}, {})
-            self.assertEqual(store.get(key)[2]['run_id'], second.run_id)
+        store = OfflineReviewStore()
+        key = ('owner', 'plan', 'chat')
+        first, second = ReviewRun(VERSION), ReviewRun(VERSION)
+        store.start(key, first.run_id, first.run_id, VERSION, 'first', 'digest')
+        with patch('evals.review_store.time', return_value=10**12):
+            store.get(key)
+            store.start(key, second.run_id, second.run_id, VERSION, 'second', 'digest')
+        with self.assertRaisesRegex(ValueError, 'REVIEW_RUN_CONFLICT'):
+            store.save(key, first.run_id, None, {'status': 'done', 'blocks': []}, {})
+        self.assertEqual(store.get(key)[2]['run_id'], second.run_id)
 
     def test_question_has_two_or_three_options(self):
         from agent.chat.review.contracts import ReviewQuestion
@@ -219,11 +214,9 @@ class ReviewInteractionHttpTest(unittest.TestCase):
     def setUp(self):
         from fastapi.testclient import TestClient
         from service.api.server import create_app
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
         adapter = Adapter()
-        store = SQLiteConversationHistory(Path(self.temp.name)/'history.sqlite')
-        workflow = ReviewWorkflow(lambda: adapter, lambda _: (deepcopy(PLAN), None), history_store=store)
+        store = OfflineReviewStore()
+        workflow = ReviewWorkflow(lambda: adapter, lambda _: (deepcopy(PLAN), None), store=store)
         with patch('service.api.server.ReviewWorkflow', return_value=workflow):
             app = create_app(Path('mcp_server.py'), review_enabled=True)
         self.client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 8000))

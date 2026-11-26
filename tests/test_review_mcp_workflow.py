@@ -1,6 +1,3 @@
-import os
-from tempfile import TemporaryDirectory
-from pathlib import Path
 """LLM Rewrite -> 父/子 MCP 工具 -> 直接提交的复合请求回归。"""
 from copy import deepcopy
 import json
@@ -13,19 +10,13 @@ import httpx
 
 from agent.chat.review.model_adapter import ModelAdapter
 from agent.chat.review.workflow import ReviewWorkflow
+from evals.review_store import OfflineReviewStore
 from service.storage.planning_jobs import fingerprint
 from service.utils.model_client import OpenAICompatibleClient
 from tests.live_review_actions import public_review_plan
 
 
 class ReviewMcpWorkflowTest(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        environment = patch.dict(os.environ, {"REVIEW_HISTORY_DB_PATH": str(Path(folder.name) / "history.sqlite")})
-        environment.start()
-        self.addCleanup(environment.stop)
-
     async def test_budget_timeout_during_commit_returns_resolved_saved_version(self):
         from agent.chat.review.edit_tools import AppliedReview
         from agent.chat.review.model_adapter import ModelTurn
@@ -47,7 +38,7 @@ class ReviewMcpWorkflowTest(unittest.IsolatedAsyncioTestCase):
             persisted["budget"] = 6200
             return AppliedReview("commit", fingerprint(persisted), (), "review_changes", [],
                                  [{"kind": "commit", "commit_id": "a" * 32, "plan_version": fingerprint(persisted)}], deepcopy(persisted))
-        workflow = ReviewWorkflow(Adapter, lambda _: (deepcopy(persisted), None))
+        workflow = ReviewWorkflow(Adapter, lambda _: (deepcopy(persisted), None), store=OfflineReviewStore())
         with patch("agent.chat.review.edit_tools._prepare_review_changes", return_value=None), \
              patch("agent.chat.review.edit_tools._commit_review_changes", side_effect=commit):
             result = await asyncio.wait_for(workflow.message("owner", persisted["plan_id"], {
@@ -74,7 +65,7 @@ class ReviewMcpWorkflowTest(unittest.IsolatedAsyncioTestCase):
             runtime = ReviewRuntime(run, plan, ledger, None)
             return await apply_review_changes(runtime, {"plan_version": run.version,
                 "operations": [{"action": "update_budget", "budget": 6200}]}, runtime.context)
-        workflow = ReviewWorkflow(lambda: None, lambda _: (deepcopy(persisted), None))
+        workflow = ReviewWorkflow(lambda: None, lambda _: (deepcopy(persisted), None), store=OfflineReviewStore())
         payload = {"conversation_id": "chat", "message_id": "m1", "plan_version": before, "text": "预算改为6200"}
         with patch.object(workflow, "_respond", side_effect=respond), \
              patch("agent.chat.review.edit_tools._prepare_review_changes", return_value=None), \
@@ -110,7 +101,7 @@ class ReviewMcpWorkflowTest(unittest.IsolatedAsyncioTestCase):
                                            [{"kind": "commit", "commit_id": "a" * 32, "plan_version": fingerprint(updated)}], updated))
         from agent.chat.review.rewrite import RewrittenPlan
         rewrite = RewrittenPlan(rewritten_prompt="调整预算后读取", tasks=[{"type": "edit", "goal": "调整预算"}])
-        workflow = ReviewWorkflow(lambda: None, lambda _: (updated, None))
+        workflow = ReviewWorkflow(lambda: None, lambda _: (updated, None), store=OfflineReviewStore())
         with patch("agent.chat.review.workflow.rewrite_user_intent", return_value=rewrite), \
              patch("agent.chat.review.workflow.run_agent", side_effect=ReviewModelError("STALE_PLAN_VERSION")):
             reply = await workflow._run_parent(runtime, None, True)
@@ -159,7 +150,7 @@ class ReviewMcpWorkflowTest(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"choices": [{"message": message,
                 "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}]})
         client = OpenAICompatibleClient("https://model.example", "fixture", transport=httpx.MockTransport(transport))
-        workflow = ReviewWorkflow(lambda: ModelAdapter(client, "fixture"), lambda _: (deepcopy(persisted), None))
+        workflow = ReviewWorkflow(lambda: ModelAdapter(client, "fixture"), lambda _: (deepcopy(persisted), None), store=OfflineReviewStore())
         place = {"place_id": "verified-poi", "name": "合成餐厅", "address": "杭州市", "cityname": "杭州市", "types": ["餐饮服务"],
                  "longitude": 120.1645, "latitude": 30.2725, "cost_per_person": 50}
         def commit(key, action, payload, updated, response, **kwargs):

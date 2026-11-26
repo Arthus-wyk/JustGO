@@ -28,7 +28,7 @@ Travel Planner 是旅行规划助手：用户输入行程需求和攻略，系�
 | `tests/`、`frontend/tests/` | 后端回归、浏览器场景和前端逻辑测试。 |
 | `docs/` | 项目规范、问题笔记与设计资料。 |
 
-主要流程：网页 → FastAPI → 规划或审核工作流 → 旅行服务 → 地图、模型和存储。攻略生成由 API 创建任务，独立 Worker 领取后执行规划图；租约、续租和检查点涉及 `service/storage/planning_jobs.py` 和 `service/travel/generation_jobs.py`。规划节点输出使用 `agent/planning/schemas/` 中的契约校验；审核契约见 `agent/chat/review/contracts.py`，HTTP 请求结构以 `service/api/server.py` 为准。
+主要流程：网页 → FastAPI → 规划或审核工作流 → 旅行服务 → 地图、模型和存储。攻略生成由 API 创建任务，独立 Worker 领取后执行规划图；租约、续租和检查点涉及 `service/storage/planning_jobs.py` 和 `service/travel/generation_jobs.py`。审核对话历史与待续答状态由 `service/storage/review_conversations.py` 写入 MySQL。规划节点输出使用 `agent/planning/schemas/` 中的契约校验；审核契约见 `agent/chat/review/contracts.py`，HTTP 请求结构以 `service/api/server.py` 为准。
 
 遵循 `AGENTS.md` 的分层约定：HTTP 和 UI 负责入口与展示，编排控制流程，旅行服务处理业务规则，外部服务和存储通过对应模块访问。生成目录和本地数据（如 `.venv/`、`frontend/node_modules/`、`frontend/dist/`、`data/`、`logs/`、`.uv-cache/`）不是源码；不要提交 `.env`、`frontend/.env.local` 或凭据。
 

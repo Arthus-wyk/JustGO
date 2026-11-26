@@ -388,9 +388,14 @@ export function PlanningPage({ api, refreshPlans }) {
       if (name === "candidates" && (plan?.planning?.stage === "activities" || viewingActivities)) {
         payload = { text: guideText, ...payload };
       }
-      const result = await api(`/api/plans/${encode(planId)}/planning/${name}`, {
+      const comparingInReview = name === "candidates" && plan?.planning?.stage === "review";
+      const paths = {
+        candidates: comparingInReview ? "review/recalculate" : "planning/transport-options/refresh",
+        choose_candidates: "planning/transport-options/select",
+      };
+      const result = await api(`/api/plans/${encode(planId)}/${paths[name] ?? `planning/${name}`}`, {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify(comparingInReview ? { ...payload, scope: "intercity_transport" } : payload),
       });
       if (!mounted.current) return result;
       hydrate(result.plan);
@@ -1048,7 +1053,7 @@ export function SheetPage({ api }) {
     setBusy(true);
     setError("");
     try {
-      await api(`/api/plans/${encode(planId)}/planning/purchase`, {
+      await api(`/api/plans/${encode(planId)}/purchases`, {
         method: "POST",
         body: JSON.stringify({ reference_id: item.reference_id, actual_total: Number(price) }),
       });

@@ -26,11 +26,6 @@ from service.integrations.travel_amap import (
     static_map,
 )
 from service.travel.itinerary_audit import audit_plan
-from service.storage.memory_store import (
-    PROFILE_SECTIONS,
-    read_preference_profile,
-    update_preference_profile,
-)
 from service.travel.recommendation_ranker import rank_candidates
 from service.travel.tool_verification import verify_tool_result
 from service.storage.planning_jobs import PlanConflict, fingerprint
@@ -58,33 +53,6 @@ from service.validation import (
 )
 
 
-def read_travel_preference_profile() -> dict[str, Any]:
-    """Read the long-term travel preference profile stored as Markdown.
-
-    Use this before personalized recommendations or when the user asks what
-    preferences are remembered.
-    """
-    return read_preference_profile()
-
-
-def update_travel_preference_profile(
-    updates: dict[str, Any],
-    note: str = "",
-) -> dict[str, Any]:
-    """Update long-term travel preferences in a Markdown profile.
-
-    Valid update categories are travel_interests, budget, trip_length, hotel,
-    departure_city, pace, restaurant, constraints, and notes.
-    """
-    if not isinstance(updates, dict):
-        return {
-            "success": False,
-            "message": "updates must be an object keyed by preference category.",
-            "valid_categories": PROFILE_SECTIONS,
-        }
-    return update_preference_profile(updates, note=note)
-
-
 def audit_travel_plan(plan_id: str) -> dict[str, Any]:
     """Check schedule and budget risks; cost overlap may make the total a range."""
     plan, error = get_plan(plan_id)
@@ -102,7 +70,7 @@ def rank_recommendations(
     """Rank candidate places with scores, reasons, and trade-offs.
 
     candidates can be raw 高德 POI summaries or saved recommendation-like
-    objects. preferences can be read from read_travel_preference_profile.
+    objects. Pass applicable preferences in the preferences argument.
     """
     if not isinstance(candidates, list):
         return {

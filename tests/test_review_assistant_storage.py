@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -5,7 +6,13 @@ from contextlib import contextmanager
 from copy import deepcopy
 from unittest.mock import patch
 from threading import Barrier
+from time import time
 from uuid import uuid4
+
+from agent.chat.review.runtime import ReviewRun
+from agent.chat.review.workflow import ReviewWorkflow
+from service.storage.review_conversations import MySQLReviewStore
+from tests.test_review_interaction import Adapter, PLAN, VERSION
 
 from service.storage import planning_jobs, review_checkpoints, review_undo
 from service.travel.review import save_review_action
@@ -288,3 +295,105 @@ class ReviewUndoMySQLTest(unittest.TestCase):
             result = update_travel_profile(self.plan_id, {"pace": "slow"})
         self.assertFalse(result["success"])
         self.assertEqual(self.get_plan()["budget"], 10000)
+
+
+class ReviewStorageWiringTest(unittest.TestCase):
+    def test_runtime_uses_mysql_storage(self):
+        workflow = ReviewWorkflow(lambda: None, lambda _: (None, None))
+        self.assertIsInstance(workflow._store, MySQLReviewStore)
+
+
+@unittest.skipUnless(os.getenv('TRAVEL_DB_HOST') == '127.0.0.1'
+                     and os.getenv('TRAVEL_DB_NAME', '').startswith('travel_e2e_'),
+                     'requires isolated MySQL')
+class MySQLReviewStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.store = MySQLReviewStore()
+        self.key = ('actor', uuid4().hex, 'Chat')
+        self.run = ReviewRun('version')
+        self.run.messages = ['你好']
+
+    def test_workflow_resumes_and_replays_across_instances(self):
+        async def scenario():
+            adapter = Adapter()
+            first = ReviewWorkflow(lambda: adapter, lambda _: (PLAN, None))
+            next_worker = ReviewWorkflow(lambda: adapter, lambda _: (PLAN, None))
+            actor = uuid4().hex
+            payload = {'conversation_id': 'Chat', 'message_id': 'first', 'plan_version': VERSION, 'text': '核对预算'}
+            paused = await first.message(actor, 'plan', payload)
+            self.assertEqual(paused['status'], 'waiting_user')
+            self.assertEqual(await next_worker.status(actor, 'plan', 'Chat'), paused)
+            self.assertEqual(await next_worker.message(actor, 'plan', payload), paused)
+            answer = {**payload, 'message_id': 'answer', 'resume_run_id': paused['run_id'],
+                      'answer': {'question_id': paused['blocks'][-1]['question_id'], 'option_ids': ['day2']}}
+            done = await next_worker.message(actor, 'plan', answer)
+            self.assertEqual(done['status'], 'done')
+            num_calls = len(adapter.calls)
+            self.assertEqual(await first.message(actor, 'plan', answer), done)
+            self.assertEqual(len(adapter.calls), num_calls)
+
+        asyncio.run(scenario())
+
+    def test_persisted_reply_is_replayed_after_another_run_starts(self):
+        self.assertIsNone(self.store.start(self.key, self.run.run_id, self.run.run_id, 'version', 'Message', 'digest'))
+        answer = {'status': 'completed', 'run_id': self.run.run_id, 'message': '已完成', 'blocks': []}
+        self.store.complete(self.key, self.run.run_id, None, answer,
+                            {'request_id': 'Message', 'digest': 'digest'}, '你好', {})
+        with self.assertRaisesRegex(ValueError, 'REVIEW_RUN_CONFLICT'):
+            self.store.save(self.key, self.run.run_id, None, {'status': 'failed'}, {})
+        self.assertEqual(self.store.get(self.key)[2], answer)
+        self.store.start(self.key, uuid4().hex, uuid4().hex, 'version', 'next', 'next-digest')
+        self.assertEqual(type(self.store)().find_reply(self.key, 'Message'), ('digest', answer))
+        self.assertEqual(self.store.start(self.key, uuid4().hex, uuid4().hex, 'version', 'Message', 'digest'), answer)
+        self.assertIsNone(self.store.find_reply(self.key, 'message'))
+        self.assertIsNone(self.store.get((*self.key[:2], 'chat')))
+        self.assertEqual(self.store.recent(self.key), [('你好', '已完成', {})])
+
+    def test_concurrent_start_and_resume_each_have_one_winner(self):
+        def compete(action):
+            gate = Barrier(2)
+
+            def attempt(index):
+                gate.wait(timeout=5)
+                try:
+                    action(type(self.store)(), index)
+                except ValueError as exc:
+                    self.assertEqual(str(exc), 'REVIEW_RUN_CONFLICT')
+                    return False
+                return True
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(sorted(pool.map(attempt, range(2))), [False, True])
+
+        runs = [self.run, ReviewRun('version')]
+        compete(lambda store, index: store.start(self.key, runs[index].run_id, runs[index].run_id,
+                                                 'version', f'msg{index}', 'digest'))
+        run_id = self.store.get(self.key)[2]['run_id']
+        winner = next(run for run in runs if run.run_id == run_id)
+        winner.expires_at = time() + 60
+        self.store.save(self.key, winner.run_id, winner.expires_at,
+                        {'status': 'waiting_user', 'run_id': run_id, 'blocks': []},
+                        {'question': {'question_id': 'question'}})
+        with self.assertRaisesRegex(ValueError, 'REVIEW_RUN_CONFLICT'):
+            self.store.claim(self.key, run_id, 'wrong-question', uuid4().hex)
+        compete(lambda store, _: store.claim(self.key, run_id, 'question', uuid4().hex))
+        with self.assertRaisesRegex(ValueError, 'REVIEW_RUN_CONFLICT'):
+            self.store.save(self.key, winner.run_id, None, {'status': 'failed'}, {})
+        self.assertEqual(self.store.get(self.key)[0], 'running')
+
+    def test_expiry_and_late_writes_cannot_replace_newer_run(self):
+        self.store.start(self.key, self.run.run_id, self.run.run_id, 'version', 'old', 'digest')
+        reply = {'status': 'waiting_user', 'blocks': [{'kind': 'question'}]}
+        self.run.expires_at = time() - 1
+        self.store.save(self.key, self.run.run_id, self.run.expires_at, reply, {})
+        status, _, expired = self.store.get(self.key)
+        self.assertEqual((status, expired['error'], expired['blocks']), ('expired', 'REVIEW_QUESTION_EXPIRED', []))
+        with self.assertRaisesRegex(ValueError, 'REVIEW_RUN_CONFLICT'):
+            self.store.save(self.key, self.run.run_id, None, {'status': 'failed'}, {})
+        newer = ReviewRun('version')
+        self.store.start(self.key, newer.run_id, newer.run_id, 'version', 'new', 'new-digest')
+        with self.assertRaisesRegex(ValueError, 'REVIEW_RUN_CONFLICT'):
+            self.store.complete(self.key, self.run.run_id, None, reply,
+                                {'request_id': 'old', 'digest': 'digest'}, '你好', {})
+        self.assertEqual(self.store.get(self.key)[2]['run_id'], newer.run_id)
+        self.assertIsNone(self.store.find_reply(self.key, 'old'))

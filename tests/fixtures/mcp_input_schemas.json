@@ -422,11 +422,6 @@
     "title": "rank_recommendationsArguments",
     "type": "object"
   },
-  "read_travel_preference_profile": {
-    "properties": {},
-    "title": "read_travel_preference_profileArguments",
-    "type": "object"
-  },
   "reconcile_travel_plan": {
     "properties": {
       "affected_days": {
@@ -556,25 +551,6 @@
       "updates"
     ],
     "title": "update_recommendationArguments",
-    "type": "object"
-  },
-  "update_travel_preference_profile": {
-    "properties": {
-      "note": {
-        "default": "",
-        "title": "Note",
-        "type": "string"
-      },
-      "updates": {
-        "additionalProperties": true,
-        "title": "Updates",
-        "type": "object"
-      }
-    },
-    "required": [
-      "updates"
-    ],
-    "title": "update_travel_preference_profileArguments",
     "type": "object"
   },
   "update_travel_profile": {

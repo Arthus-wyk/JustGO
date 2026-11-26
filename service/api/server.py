@@ -41,6 +41,15 @@ from service.utils.model_client import AVAILABLE_MODELS, create_model_client, va
 from observability import flush as flush_observability
 
 
+# 兼容入口只开放已发布的同步动作，规划图新增的内部动作不会自动成为 HTTP 接口。
+LEGACY_PLANNING_ACTIONS = frozenset({
+    "acknowledge_purchase", "activities", "add_activity", "candidates", "choose_activities",
+    "choose_candidates", "confirm", "day_departure", "draft", "edit_places", "exclude_activity", "guide",
+    "move_activity", "optimize_routes", "purchase", "recalculate_routes", "resolve_place", "review_changes", "route_mode", "route_modes",
+    "transport_stops", "update_activity", "update_budget",
+})
+
+
 def _public_plan(plan):
     planning = plan.get("planning") or {}
     if planning.get("guide_text") and "guide_days" not in planning:
@@ -394,8 +403,8 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
     def generation_status(plan_id: str):
         return {"success": True, "job": planning_jobs.read_job(plan_id)}
 
-    @app.post("/api/plans/{plan_id}/planning/{action}")
-    def planning_action(plan_id: str, action: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+    def execute_plan_action(plan_id: str, action: str, request: Request, payload: dict, include_version: bool,
+                            *, review_stage: bool | None = None):
         """同步执行一次行程操作并保存。
 
         规划页和审核页的按钮都打到这里：选交通、填攻略、改顺序、改交通、
@@ -418,6 +427,9 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
         plan, error = get_plan(plan_id)
         if error or plan is None:
             raise HTTPException(status_code=404, detail=(error or {}).get("message", "Plan not found"))
+        in_review = (plan.get("planning") or {}).get("stage") == "review"
+        if review_stage is not None and in_review != review_stage:
+            raise HTTPException(status_code=409, detail="当前行程阶段不支持此交通操作。")
         # 版本是整份计划的内容指纹，不是自增序号。字段顺序和数据库归一化都会改变它，
         # 所以后面需要版本的路径会在写入后重新读取，再用读回的计划计算指纹。
         scope_version = planning_jobs.fingerprint(plan)
@@ -465,7 +477,7 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
         # 审核中的修改先试算再按试算结果提交，保证落盘的就是用户刚看到的行程。
         # 审核页重新比较交通也走这条，因为此时计划已在 review，不能再按初次选候选的方式覆盖。
         # 规划页尚未进入审核时的 candidates 留在下面的规划图分支。
-        if action in REVIEW_ACTIONS or (action == "candidates" and plan.get("planning", {}).get("stage") == "review"):
+        if action in REVIEW_ACTIONS or (action == "candidates" and in_review):
             try:
                 outcome = save_review_action(plan, action, payload, intent=intent) if intent else save_review_action(plan, action, payload)
             except planning_jobs.PlanConflict as exc:
@@ -499,6 +511,58 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
         if action == 'optimize_routes':
             response['optimization_message'] = outcome['optimization_message']
         return response
+
+    @app.post("/api/plans/{plan_id}/planning/transport-options/refresh", summary="刷新往返交通候选")
+    def refresh_transport_options(plan_id: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """在初次规划阶段查询或刷新去程与回程的交通候选。"""
+        return execute_plan_action(plan_id, "candidates", request, payload, include_version, review_stage=False)
+
+    @app.post("/api/plans/{plan_id}/planning/transport-options/select", summary="保存往返交通选择")
+    def select_transport_options(plan_id: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """保存用户选中的去程与回程，并推进初次规划。"""
+        return execute_plan_action(plan_id, "choose_candidates", request, payload, include_version, review_stage=False)
+
+    @app.post("/api/plans/{plan_id}/review/changes", summary="批量保存审核修改")
+    def save_itinerary_changes(plan_id: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """以同一行程版本批量试算和保存修改，可关联本机助手的撤销记录。"""
+        return execute_plan_action(plan_id, "review_changes", request, payload, include_version)
+
+    @app.post("/api/plans/{plan_id}/review/recalculate", summary="重算审核路线或大交通")
+    def recalculate_itinerary(plan_id: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """按范围重算行程内路线，或重新比较往返大交通候选。"""
+        scope = payload.get("scope")
+        if scope == "routes":
+            action = "recalculate_routes"
+        elif scope == "intercity_transport":
+            action = "candidates"
+        else:
+            raise HTTPException(status_code=422, detail="scope 必须为 routes 或 intercity_transport。")
+        values = {key: value for key, value in payload.items() if key != "scope"}
+        return execute_plan_action(plan_id, action, request, values, include_version, review_stage=True)
+
+    @app.post("/api/plans/{plan_id}/review/optimize", summary="优化审核行程顺序")
+    def optimize_itinerary(plan_id: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """试算更优的游览顺序和路线，仅在优化通过时保存。"""
+        return execute_plan_action(plan_id, "optimize_routes", request, payload, include_version)
+
+    @app.post("/api/plans/{plan_id}/review/confirm", summary="确认行程")
+    def confirm_itinerary(plan_id: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """核对提交版本和确认条件，保存后开放行程单。"""
+        return execute_plan_action(plan_id, "confirm", request, payload, include_version)
+
+    @app.post("/api/plans/{plan_id}/purchases", summary="记录购买信息")
+    def record_itinerary_purchase(plan_id: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """为已确认行程登记实际购买信息，供行程单展示。"""
+        return execute_plan_action(plan_id, "purchase", request, payload, include_version)
+
+    @app.post("/api/plans/{plan_id}/planning/{action}")
+    def planning_action(plan_id: str, action: str, request: Request, payload: dict = Body(...), include_version: bool = False):
+        """执行常规规划操作，并兼容迁移前的同步接口地址。"""
+        if action == "generate_from_guide":
+            raise HTTPException(status_code=400, detail="请通过 /generation 提交攻略生成任务。")
+        if action not in LEGACY_PLANNING_ACTIONS:
+            raise HTTPException(status_code=400, detail="Unknown planning action")
+        return execute_plan_action(plan_id, action, request, payload, include_version)
 
     @app.get("/api/logs/runs")
     def runtime_runs(

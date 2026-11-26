@@ -17,6 +17,7 @@ from agent.chat.review.questions import answer_text, user_text
 from agent.chat.review.model_adapter import ModelAdapter, ReviewModelError, RunBudget
 from agent.chat.review.search import NearbySearch, map_call, restaurant_keyword
 from agent.chat.review.workflow import ReviewWorkflow
+from evals.review_store import OfflineReviewStore
 from service.storage.planning_jobs import PlanConflict, fingerprint
 from service.travel.planning import create_draft
 from service.api.server import create_app
@@ -133,7 +134,7 @@ class ReviewSearchTest(unittest.IsolatedAsyncioTestCase):
                 "finish_reason": "tool_calls" if isinstance(output, list) else "stop"}]})
 
         client = OpenAICompatibleClient("https://model.example", "test-key", transport=httpx.MockTransport(respond))
-        return ReviewWorkflow(lambda: ModelAdapter(client, "test"), lambda _: (self.plan, None))
+        return ReviewWorkflow(lambda: ModelAdapter(client, "test"), lambda _: (self.plan, None), store=OfflineReviewStore())
 
     def payload(self, case, message_id="m1", **fields):
         return {"conversation_id": "conv", "message_id": message_id, "plan_version": self.version,
@@ -238,7 +239,7 @@ class ReviewSearchTest(unittest.IsolatedAsyncioTestCase):
     async def test_unconfigured_model_offers_manual_editor_without_saving(self):
         self.plan["planning"] = {"stage": "review"}
         self.version = fingerprint(self.plan)
-        workflow = ReviewWorkflow(Mock(side_effect=ValueError("unconfigured")), lambda _: (self.plan, None))
+        workflow = ReviewWorkflow(Mock(side_effect=ValueError("unconfigured")), lambda _: (self.plan, None), store=OfflineReviewStore())
         for case in ("TW-09", "TW-10"):
             result = await workflow.message("local", "tw", self.payload(case, case))
             self.assertEqual(result["blocks"][0]["kind"], "edit")

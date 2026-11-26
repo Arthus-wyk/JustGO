@@ -1,15 +1,11 @@
-"""跨 Run 的审核对话历史：SQLite 持久化；只把脱敏的历史摘要交给模型。
+"""跨 Run 的审核对话历史：只把脱敏的历史摘要交给模型。
 
 历史记录只用于指代消解和语义理解，绝不恢复上一 Run 的 EvidenceLedger。
-SQLite 是单机参考实现；多实例部署时应替换为业务数据库实现。
 """
 from __future__ import annotations
 
 import json
-import sqlite3
-from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 
@@ -133,78 +129,3 @@ def build_context(reply: dict, tool_events: list[dict], rewritten_prompt: str | 
         "blocks": blocks,
         "tool_events": tool_events[-14:],
     }
-
-
-class SQLiteConversationHistory:
-    def __init__(self, path: str | Path) -> None:
-        self.path = str(path)
-        if self.path == ":memory:":
-            raise ValueError("Use a file-backed SQLite database for persistent conversation history")
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS review_conversation_turns (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    actor_id TEXT NOT NULL,
-                    plan_id TEXT NOT NULL,
-                    conversation_id TEXT NOT NULL,
-                    message_id TEXT NOT NULL,
-                    request_digest TEXT NOT NULL,
-                    user_text TEXT NOT NULL,
-                    assistant_text TEXT NOT NULL,
-                    context_json TEXT NOT NULL,
-                    reply_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE (actor_id, plan_id, conversation_id, message_id)
-                )
-            """)
-            conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_review_turns_conversation
-                ON review_conversation_turns(actor_id, plan_id, conversation_id, id)
-            """)
-
-    @contextmanager
-    def _connect(self):
-        conn = sqlite3.connect(self.path, timeout=10)
-        try:
-            conn.execute("PRAGMA busy_timeout=10000")
-            yield conn
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    def find_reply(self, key: tuple[str, str, str], message_id: str) -> tuple[str, dict] | None:
-        with self._connect() as conn:
-            row = conn.execute("""
-                SELECT request_digest, reply_json FROM review_conversation_turns
-                WHERE actor_id=? AND plan_id=? AND conversation_id=? AND message_id=?
-            """, (*key, message_id)).fetchone()
-        return (row[0], json.loads(row[1])) if row else None
-
-    def recent(self, key: tuple[str, str, str], limit: int = 8) -> list[HistoryTurn]:
-        with self._connect() as conn:
-            rows = conn.execute("""
-                SELECT user_text, assistant_text, context_json FROM review_conversation_turns
-                WHERE actor_id=? AND plan_id=? AND conversation_id=?
-                ORDER BY id DESC LIMIT ?
-            """, (*key, limit)).fetchall()
-        return [HistoryTurn(user, assistant, json.loads(context))
-                for user, assistant, context in reversed(rows)]
-
-    def append(self, key: tuple[str, str, str], message_id: str, digest: str,
-               user_text: str, reply: dict, tool_events: list[dict],
-               rewritten_prompt: str | None) -> None:
-        # 完整 reply 仅用于幂等重放，可能含当前用户有权查看的详情。
-        # 存储目录必须按包含私人行程数据的数据库进行权限、备份和保留策略管理。
-        context = build_context(reply, tool_events, rewritten_prompt)
-        with self._connect() as conn:
-            conn.execute("""
-                INSERT INTO review_conversation_turns
-                (actor_id, plan_id, conversation_id, message_id, request_digest,
-                 user_text, assistant_text, context_json, reply_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (*key, message_id, digest, user_text, str(reply.get("message") or ""),
-                  json.dumps(context, ensure_ascii=False), json.dumps(reply, ensure_ascii=False)))

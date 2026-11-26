@@ -12,16 +12,17 @@ from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from time import time
+from uuid import uuid4
 
 from agent.chat.review.contracts import CancelReviewRun, Delivery, ParentDelivery, ReviewMessage
 from agent.chat.review.questions import ReviewPaused, answer_text, question_block, clarification
-from agent.chat.review.checkpoints import SQLiteReviewCheckpoints, WAIT_SECONDS, snapshot, restore, restore_runtime
+from agent.chat.review.checkpoints import WAIT_SECONDS, snapshot, restore, restore_runtime
 from agent.chat.review.output import public_blocks
 from pydantic import ValidationError
 from agent.chat.review.delivery import task_delivery
 from agent.chat.review.evidence import EvidenceLedger, ReviewScope
 from agent.chat.review.guards import delivery_blocks
-from agent.chat.review.history import SQLiteConversationHistory
+from agent.chat.review.history import HistoryTurn, build_context
 from agent.chat.review.rewrite import RewrittenPlan, rewrite_user_intent
 from agent.chat.review.runtime import ReviewRun, ReviewRuntime
 from agent.chat.review.catalog import review_tool_session
@@ -30,6 +31,7 @@ from agent.chat.review.model_adapter import ModelAdapter, ReviewModelError
 from agent.chat.review.prompts import PARENT_PROMPT
 from agent.chat.review.tracing import finish_review_trace, review_trace
 from service.storage.planning_jobs import fingerprint
+from service.storage.review_conversations import MySQLReviewStore, ReviewRunConflict
 from service.utils.request_log import write_event
 from observability import span
 
@@ -39,16 +41,11 @@ class ReviewWorkflow:
         adapter: Callable[[], ModelAdapter],
         load_plan: Callable[[str], tuple[dict | None, dict | None]],
         *,
-        history_store: SQLiteConversationHistory | None = None,
+        store=None,
     ) -> None:
         self._adapter = adapter
         self._load_plan = load_plan
-        # 每条对话与 Run 解耦，跨任务/进程重启继续使用已完成轮次的上下文。
-        # 部署时将 REVIEW_HISTORY_DB_PATH 设置为持久化受保护的存储位置。
-        self._history = history_store or SQLiteConversationHistory(
-            Path(os.environ.get("REVIEW_HISTORY_DB_PATH", "data/review_conversations.sqlite3"))
-        )
-        self._checkpoints = SQLiteReviewCheckpoints(self._history.path)
+        self._store = store if store is not None else MySQLReviewStore()
         self._runs: OrderedDict[tuple[str, str, str], ReviewRun] = OrderedDict()
 
     async def message(self, actor: str, plan_id: str, payload: dict | ReviewMessage) -> dict:
@@ -118,14 +115,14 @@ class ReviewWorkflow:
                 raise ValueError("REVIEW_RUN_CONFLICT")
             return reply
         # 幂等回放必须优先于版本检查：重复提交原操作不能因已更新版本再次执行。
-        previous = await asyncio.to_thread(self._history.find_reply, key, request.message_id)
+        previous = await asyncio.to_thread(self._store.find_reply, key, request.message_id)
         if previous is not None:
             previous_digest, reply = previous
             if previous_digest != digest:
                 raise ValueError("REVIEW_RUN_CONFLICT")
             return reply
 
-        checkpoint = await asyncio.to_thread(self._checkpoints.get, key)
+        checkpoint = await asyncio.to_thread(self._store.get, key)
         if checkpoint and checkpoint[1].get("request_id") == request.message_id:
             if checkpoint[1].get("digest") != digest:
                 raise ValueError("REVIEW_RUN_CONFLICT")
@@ -133,7 +130,7 @@ class ReviewWorkflow:
                 return checkpoint[2]
         if checkpoint and checkpoint[0] == "waiting_user" and checkpoint[2]["plan_version"] != version:
             stale = self._stale_reply(checkpoint[2])
-            await asyncio.to_thread(self._checkpoints.invalidate, key, stale["run_id"], stale)
+            await asyncio.to_thread(self._store.invalidate, key, stale["run_id"], stale)
             checkpoint = ("stale", checkpoint[1], stale)
         if request.plan_version != version:
             raise ValueError("STALE_PLAN_VERSION")
@@ -141,6 +138,8 @@ class ReviewWorkflow:
         if run and run.running:
             raise ValueError("REVIEW_RUN_CONFLICT")
 
+        # Resuming keeps the public run ID, but the old worker must lose write access.
+        lease_token = uuid4().hex
         if request.answer:
             if not checkpoint or checkpoint[0] != "waiting_user" or not request.resume_run_id:
                 raise ValueError("REVIEW_RUN_CONFLICT")
@@ -148,7 +147,7 @@ class ReviewWorkflow:
             if state["run_id"] != request.resume_run_id or state["version"] != version:
                 raise ValueError("REVIEW_RUN_CONFLICT")
             combined = answer_text(request.answer, (state["question"],), request.answer.custom_text or request.text)
-            await asyncio.to_thread(self._checkpoints.claim, key, request.resume_run_id, request.answer.question_id)
+            await asyncio.to_thread(self._store.claim, key, request.resume_run_id, request.answer.question_id, lease_token)
             run = restore(state)
             if run.evidence.scope != ReviewScope(actor, plan_id, request.conversation_id, run.run_id, version):
                 raise ValueError("REVIEW_RUN_CONFLICT")
@@ -172,38 +171,44 @@ class ReviewWorkflow:
             run.messages = [request.text]
             scope = ReviewScope(actor, plan_id, request.conversation_id, run.run_id, version)
             run.evidence = EvidenceLedger(scope)
-            await asyncio.to_thread(self._checkpoints.start, key, run, request.message_id, digest)
+            replay = await asyncio.to_thread(self._store.start, key, run.run_id, lease_token, version,
+                                             request.message_id, digest)
+            if replay is not None:
+                return replay
             self._runs[key] = run
 
         self._runs.move_to_end(key)
         run.running = True
         run.state = "running"
         try:
-            run.history = await asyncio.to_thread(self._history.recent, key, 8)
+            run.history = [HistoryTurn(*turn) for turn in await asyncio.to_thread(self._store.recent, key, 8)]
             result = await self._respond(run, plan, run.evidence)
 
             # 即使持久化层异常，也先保存本进程内的真实提交回执，供 status 查询。
             run.latest = result
             run.state = result["status"]
             stored_state = {**(run.saved_runtime or {}), "request_id": request.message_id, "digest": digest}
-            await asyncio.to_thread(self._checkpoints.save, key, run, result, stored_state)
+            context = build_context(result, run.tool_events, run.last_rewritten)
+            await asyncio.to_thread(self._store.complete, key, lease_token, run.expires_at,
+                                    result, stored_state, run.messages[-1], context)
             run.replies[request.message_id] = (digest, result)
             if len(run.replies) > 64:
                 run.replies.pop(next(iter(run.replies)))
-            # 生产环境应把本存储与计划提交纳入同一业务事务/Outbox 可靠交付。
-            await asyncio.to_thread(
-                self._history.append, key, request.message_id, digest, run.messages[-1],
-                result, run.tool_events, run.last_rewritten,
-            )
             return result
         except asyncio.CancelledError:
             saved = run.version != version
-            run.latest = self._reply(run, "clarify" if saved else "failed",
+            cancelled = self._reply(run, "clarify" if saved else "failed",
                                     [{"kind": "commit", "commit_id": run.run_id, "plan_version": run.version}] if saved else [],
                                     "行程修改已保存，连接已断开，请重新读取后继续。" if saved else "连接已断开。",
                                     "REQUEST_CANCELLED")
-            run.replies[request.message_id] = (digest, run.latest)
-            await asyncio.to_thread(self._checkpoints.save, key, run, run.latest, {})
+            try:
+                await asyncio.to_thread(self._store.save, key, lease_token, run.expires_at, cancelled, {})
+            except ReviewRunConflict:
+                # The completion thread may already have committed the reply.
+                pass
+            else:
+                run.latest = cancelled
+                run.replies[request.message_id] = (digest, cancelled)
             raise
         except Exception as exc:
             write_event("review.events", {"run_id": run.run_id, "event": "review_execution_failed", "type": type(exc).__name__})
@@ -211,8 +216,8 @@ class ReviewWorkflow:
                             if run.version != version else [])
             result = self._reply(run, "failed", saved_blocks,
                 "执行中断，已保存的修改仍保留，请重新读取后继续。", "REVIEW_EXECUTION_INTERRUPTED")
+            await asyncio.to_thread(self._store.save, key, lease_token, run.expires_at, result, {})
             run.latest = result
-            await asyncio.to_thread(self._checkpoints.save, key, run, result, {})
             return result
         finally:
             run.running = False
@@ -223,7 +228,7 @@ class ReviewWorkflow:
         run = self._runs.get(key)
         if run and run.running:
             return self._reply(run, "running", [], "正在处理。")
-        checkpoint = await asyncio.to_thread(self._checkpoints.get, key)
+        checkpoint = await asyncio.to_thread(self._store.get, key)
         if checkpoint is None:
             if run is None or run.latest is None or run_id and run.run_id != run_id:
                 raise LookupError("REVIEW_RUN_NOT_FOUND")
@@ -234,7 +239,7 @@ class ReviewWorkflow:
         if reply["plan_version"] != fingerprint(plan):
             if state == "waiting_user":
                 stale = self._stale_reply(reply)
-                await asyncio.to_thread(self._checkpoints.invalidate, key, stale["run_id"], stale)
+                await asyncio.to_thread(self._store.invalidate, key, stale["run_id"], stale)
                 return stale
             if state != "stale":
                 raise ValueError("STALE_PLAN_VERSION")
@@ -253,7 +258,7 @@ class ReviewWorkflow:
         plan = await self._plan(plan_id)
         if fingerprint(plan) != request.plan_version:
             raise ValueError("STALE_PLAN_VERSION")
-        checkpoint = await asyncio.to_thread(self._checkpoints.get, key)
+        checkpoint = await asyncio.to_thread(self._store.get, key)
         if not checkpoint or checkpoint[2]["run_id"] != request.run_id:
             raise ValueError("REVIEW_RUN_CONFLICT")
         status, state, reply = checkpoint
@@ -261,11 +266,12 @@ class ReviewWorkflow:
             return reply
         if status != "waiting_user":
             raise ValueError("REVIEW_RUN_CONFLICT")
-        await asyncio.to_thread(self._checkpoints.claim, key, request.run_id, state["question"]["question_id"])
+        lease_token = uuid4().hex
+        await asyncio.to_thread(self._store.claim, key, request.run_id, state["question"]["question_id"], lease_token)
         run = restore(state)
         result = self._reply(run, "cancelled", [b for b in reply["blocks"] if b["kind"] != "question"],
                              "已取消后续操作，已保存的修改仍保留。")
-        await asyncio.to_thread(self._checkpoints.save, key, run, result, {})
+        await asyncio.to_thread(self._store.save, key, lease_token, run.expires_at, result, {})
         run.latest = result
         self._runs[key] = run
         return result

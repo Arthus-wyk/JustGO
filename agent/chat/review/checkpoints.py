@@ -1,9 +1,5 @@
-"""Persist resumable review state and atomically consume waiting questions."""
-import json
-import sqlite3
-from contextlib import contextmanager
+"""Serialize the review runtime for durable continuation."""
 from dataclasses import asdict
-from time import time
 
 from agent.chat.review.contracts import ViewerPlaceDetail
 from agent.chat.review.edit_tools import AppliedReview
@@ -66,78 +62,3 @@ def restore_runtime(runtime: ReviewRuntime) -> None:
     runtime.commits = [AppliedReview(**{**commit, 'operations': tuple(commit['operations'])}) for commit in state['commits']]
     runtime.candidate_deliveries = state['candidate_deliveries']
     runtime.completed_search_tasks = set(state['completed_search_tasks'])
-
-
-class SQLiteReviewCheckpoints:
-    def __init__(self, path: str):
-        self.path = path
-        with self.connect() as conn:
-            conn.execute('''CREATE TABLE IF NOT EXISTS review_waiting_runs (
-                actor TEXT NOT NULL, plan_id TEXT NOT NULL, conversation TEXT NOT NULL,
-                run_id TEXT NOT NULL, status TEXT NOT NULL, expires REAL NOT NULL,
-                state TEXT NOT NULL, reply TEXT NOT NULL,
-                PRIMARY KEY(actor,plan_id,conversation))''')
-
-    @contextmanager
-    def connect(self):
-        conn = sqlite3.connect(self.path, timeout=10)
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
-
-    def start(self, key: tuple[str, str, str], run: ReviewRun, request_id: str, digest: str) -> None:
-        """Acquire the conversation before any model call, including across workers."""
-        with self.connect() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute('SELECT status,expires FROM review_waiting_runs WHERE actor=? AND plan_id=? AND conversation=?', key).fetchone()
-            if row and row[0] in {'waiting_user', 'running'} and row[1] > time():
-                raise ValueError('REVIEW_RUN_CONFLICT')
-            reply = {'schema_version': 1, 'run_id': run.run_id, 'plan_version': run.version,
-                     'status': 'running', 'blocks': [], 'message': '正在处理。', 'error': None}
-            state = {'request_id': request_id, 'digest': digest}
-            conn.execute('INSERT OR REPLACE INTO review_waiting_runs VALUES (?,?,?,?,?,?,?,?)',
-                (*key, run.run_id, 'running', time() + 240, json.dumps(state), json.dumps(reply, ensure_ascii=False)))
-
-    def save(self, key: tuple[str, str, str], run: ReviewRun, response: dict, state: dict) -> None:
-        with self.connect() as conn:
-            updated = conn.execute('''INSERT INTO review_waiting_runs VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(actor,plan_id,conversation) DO UPDATE SET
-                run_id=excluded.run_id,status=excluded.status,expires=excluded.expires,
-                state=excluded.state,reply=excluded.reply
-                WHERE review_waiting_runs.run_id=excluded.run_id''',
-                (*key, run.run_id, response['status'], run.expires_at or 0,
-                 json.dumps(state, ensure_ascii=False, allow_nan=False),
-                 json.dumps(response, ensure_ascii=False, allow_nan=False)))
-            if updated.rowcount != 1:
-                raise ValueError('REVIEW_RUN_CONFLICT')
-
-    def get(self, key: tuple[str, str, str]) -> tuple[str, dict, dict] | None:
-        with self.connect() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute('SELECT status,expires,state,reply FROM review_waiting_runs WHERE actor=? AND plan_id=? AND conversation=?', key).fetchone()
-            if row is None:
-                return None
-            status, expires, state, reply = row[0], row[1], json.loads(row[2]), json.loads(row[3])
-            if status in {'waiting_user', 'running'} and expires <= time():
-                status = 'expired' if status == 'waiting_user' else 'failed'
-                reply.update(status=status, message='等待已过期或执行已中断，请重新读取行程后提出需求。', error='REVIEW_QUESTION_EXPIRED' if status == 'expired' else 'REVIEW_EXECUTION_INTERRUPTED')
-                reply['blocks'] = [b for b in reply['blocks'] if b['kind'] != 'question']
-                conn.execute('UPDATE review_waiting_runs SET status=?,reply=? WHERE actor=? AND plan_id=? AND conversation=?',
-                             (status, json.dumps(reply, ensure_ascii=False), *key))
-            return status, state, reply
-
-    def invalidate(self, key: tuple[str, str, str], run_id: str, reply: dict) -> None:
-        with self.connect() as conn:
-            conn.execute('UPDATE review_waiting_runs SET status=?,reply=? WHERE actor=? AND plan_id=? AND conversation=? AND run_id=? AND status=?',
-                ('stale', json.dumps(reply, ensure_ascii=False), *key, run_id, 'waiting_user'))
-
-    def claim(self, key: tuple[str, str, str], run_id: str, question_id: str) -> None:
-        with self.connect() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            row = conn.execute('SELECT state FROM review_waiting_runs WHERE actor=? AND plan_id=? AND conversation=? AND run_id=? AND status=? AND expires>?',
-                               (*key, run_id, 'waiting_user', time())).fetchone()
-            if not row or json.loads(row[0])['question']['question_id'] != question_id:
-                raise ValueError('REVIEW_RUN_CONFLICT')
-            conn.execute('UPDATE review_waiting_runs SET status=?,expires=? WHERE actor=? AND plan_id=? AND conversation=?', ('running', time() + 240, *key))

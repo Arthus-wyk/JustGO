@@ -1,6 +1,8 @@
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from planning_fixtures import located_plan, mock_itinerary_proposal
 
@@ -55,9 +57,9 @@ class GuidedApiTests(unittest.TestCase):
         path = f"/api/plans/{plan_id}"
         version = self.get(path)["plan_version"]
         with patch.object(server.planning_jobs, "save_review_changes") as save:
-            stale = self.client.post(f"{path}/planning/optimize_routes", json={"plan_version": "stale"})
+            stale = self.client.post(f"{path}/review/optimize", json={"plan_version": "stale"})
             self.assertEqual(stale.status_code, 409)
-            result = self.request(f"{path}/planning/optimize_routes", {"plan_version": version})
+            result = self.request(f"{path}/review/optimize", {"plan_version": version})
             save.assert_not_called()
         self.assertIn("已保留原行程", result["optimization_message"])
         self.assertEqual(result["plan_version"], version)
@@ -112,7 +114,7 @@ class GuidedApiTests(unittest.TestCase):
         self.request(f"/api/plans/{plan_id}/planning/draft", {})
         self.request(f"/api/plans/{plan_id}/planning/confirm", {})
         before = self.get(f"/api/plans/{plan_id}/sheet")["sheet"]["budget"]["estimated_total"]
-        self.request(f"/api/plans/{plan_id}/planning/purchase", {
+        self.request(f"/api/plans/{plan_id}/purchases", {
             "reference_id": outbound["id"], "actual_total": 80,
         })
         sheet = self.get(f"/api/plans/{plan_id}/sheet")["sheet"]
@@ -149,3 +151,74 @@ class GuidedApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_migrated_endpoints_have_chinese_openapi_summaries():
+    paths = server.create_app(Path('mcp_server.py')).openapi()['paths']
+    endpoints = {
+        '/planning/transport-options/refresh': '刷新往返交通候选',
+        '/planning/transport-options/select': '保存往返交通选择',
+        '/review/changes': '批量保存审核修改',
+        '/review/recalculate': '重算审核路线或大交通',
+        '/review/optimize': '优化审核行程顺序',
+        '/review/confirm': '确认行程',
+        '/purchases': '记录购买信息',
+    }
+    for suffix, summary in endpoints.items():
+        assert paths['/api/plans/{plan_id}' + suffix]['post']['summary'] == summary
+
+
+@pytest.mark.parametrize(('name', 'stage', 'payload', 'action', 'review'), [
+    ('refresh_transport_options', 'requirements', {}, 'candidates', False),
+    ('select_transport_options', 'candidates', {}, 'choose_candidates', False),
+    ('save_itinerary_changes', 'review', {'operations': []}, 'review_changes', True),
+    ('recalculate_itinerary', 'review', {'scope': 'routes'}, 'recalculate_routes', True),
+    ('recalculate_itinerary', 'review', {'scope': 'intercity_transport'}, 'candidates', True),
+    ('optimize_itinerary', 'review', {}, 'optimize_routes', True),
+    ('confirm_itinerary', 'review', {}, 'confirm', True),
+    ('record_itinerary_purchase', 'confirmed', {}, 'purchase', False),
+])
+def test_migrated_endpoints_reuse_existing_use_cases(name, stage, payload, action, review):
+    plan = {'plan_id': 'migration', 'planning': {'stage': stage}}
+    outcome = {'plan': plan, 'trace': [], 'optimization_message': '完成'}
+    endpoint = next(route.endpoint for route in server.create_app(Path('mcp_server.py')).routes if route.name == name)
+    with patch.object(server, 'get_plan', return_value=(plan, None)), patch.object(server, 'save_plan'), \
+         patch.object(server, 'save_review_action', return_value=outcome) as save, \
+         patch.object(server, 'run_planning_action', return_value=outcome) as graph:
+        response = endpoint('migration', None, payload, True)
+    (save if review else graph).assert_called_once_with(plan, action, {
+        key: value for key, value in payload.items() if key != 'scope'
+    })
+    (graph if review else save).assert_not_called()
+    assert response['plan_version'] == server.planning_jobs.fingerprint(plan)
+
+
+@pytest.mark.parametrize(('name', 'stage', 'payload', 'status'), [
+    ('refresh_transport_options', 'review', {}, 409),
+    ('recalculate_itinerary', 'requirements', {'scope': 'intercity_transport'}, 409),
+    ('recalculate_itinerary', 'review', {'scope': []}, 422),
+])
+def test_migrated_endpoints_reject_invalid_stage_or_scope(name, stage, payload, status):
+    plan = {'plan_id': 'migration', 'planning': {'stage': stage}}
+    endpoint = next(route.endpoint for route in server.create_app(Path('mcp_server.py')).routes if route.name == name)
+    with patch.object(server, 'get_plan', return_value=(plan, None)), \
+         patch.object(server, 'run_planning_action') as graph, \
+         patch.object(server, 'save_review_action') as save, pytest.raises(HTTPException) as error:
+        endpoint('migration', None, payload)
+    assert error.value.status_code == status
+    graph.assert_not_called()
+    save.assert_not_called()
+
+
+@pytest.mark.parametrize(('action', 'message'), [
+    ('generate_from_guide', '/generation'),
+    ('unpublished_graph_action', 'Unknown planning action'),
+])
+def test_legacy_route_rejects_actions_outside_public_sync_contract(action, message):
+    app = server.create_app(Path('mcp_server.py'))
+    endpoint = next(route.endpoint for route in app.routes if route.name == 'planning_action')
+    with patch.object(server, 'run_planning_action') as graph, pytest.raises(HTTPException) as error:
+        endpoint('migration', action, None, {'text': '攻略'})
+    assert error.value.status_code == 400
+    assert message in error.value.detail
+    graph.assert_not_called()

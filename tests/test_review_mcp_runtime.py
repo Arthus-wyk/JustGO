@@ -1,6 +1,3 @@
-import os
-from tempfile import TemporaryDirectory
-from pathlib import Path
 """审核工具使用真实进程内 MCP；外部模型、地图与数据库在集成边界替换。"""
 import asyncio
 from copy import deepcopy
@@ -18,13 +15,6 @@ from service.storage.planning_jobs import fingerprint
 
 
 class ReviewMcpRuntimeTest(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        environment = patch.dict(os.environ, {"REVIEW_HISTORY_DB_PATH": str(Path(folder.name) / "history.sqlite")})
-        environment.start()
-        self.addCleanup(environment.stop)
-
     def runtime(self, *, actor="owner"):
         from agent.chat.review.runtime import ReviewRun, ReviewRuntime
         plan = {"plan_id": "plan", "destination": "杭州", "budget": 5000, "currency": "CNY",

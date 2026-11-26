@@ -9,7 +9,7 @@ from agent.tools.context import ToolContext
 from agent.tools.mcp import expose_tools
 from agent.tools.registry import ToolRegistry
 
-MODULE_NAMES = ("plan", "itinerary", "maps", "recommendation", "memory")
+MODULE_NAMES = ("plan", "itinerary", "maps", "recommendation", "verification")
 
 
 def modules() -> list[Any]:
@@ -54,8 +54,6 @@ TOOL_GUIDANCE: dict[str, str] = {
     "update_recommendation": "Use to edit a saved recommendation. Requires plan_id/recommendation_id; side effect: persists changes.",
     "add_budget_item": "Use to persist one budget expense. Do not use for estimating a whole trip; requires plan_id and expense fields. Side effect: writes budget data.",
     "audit_travel_plan": "Use to check schedule, pace, conflicts, and budget. Do not use to mutate; requires plan_id and is read-only.",
-    "read_travel_preference_profile": "Use to read long-term preferences. Do not use for trip-specific fields; read-only.",
-    "update_travel_preference_profile": "Use only when the user explicitly asks to remember a lasting preference. Side effect: writes persistent memory; do not use for one-trip constraints.",
     "verify_last_tool_result": "Use internally to verify completion claims after a tool call. Do not call as a substitute for the underlying operation; read-only.",
     "update_itinerary_routes": "Use to persist already-calculated route records. Do not use to calculate routes; requires valid item IDs and route objects. Side effect: writes route data.",
 }
@@ -73,7 +71,6 @@ def tool_metadata() -> dict[str, dict[str, Any]]:
                 "get_travel_plan",
                 "list_travel_plans",
                 "summarize_travel_plan",
-                "read_travel_preference_profile",
             },
         }
         for module in modules()

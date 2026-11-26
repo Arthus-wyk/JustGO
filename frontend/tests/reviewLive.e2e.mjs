@@ -94,7 +94,7 @@ async function checkEdit(page, caseId, chat, result, planId, baseline, evidence)
   assert.equal(await field.inputValue(), isBudget ? '10000' : '90');
   assert.equal(await chat.getByRole('button', { name: '撤回', exact: true }).count(), 0);
   const saved = page.waitForResponse(response => response.request().method() === 'POST'
-    && new URL(response.url()).pathname.endsWith('/planning/review_changes'));
+    && new URL(response.url()).pathname.endsWith('/review/changes'));
   await field.fill(isBudget ? '10500' : '120');
   await field.blur();
   await page.locator('#review-save').click();

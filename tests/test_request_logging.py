@@ -122,6 +122,34 @@ class RequestLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([k for k, _ in events], ["api.requests", "api.requests", "api.responses", "api.responses", "api.responses"])
         self.assertEqual(len({v["call_id"] for _, v in events}), 1)
 
+    async def test_migrated_review_path_excludes_private_payload_from_logs(self):
+        from service.api.request_logging import RequestLoggingMiddleware
+
+        events = []
+        body = b'{"notes":"private itinerary notes"}'
+
+        async def app(scope, receive, send):
+            request = await receive()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": request["body"]})
+
+        async def receive():
+            return {"type": "http.request", "body": body}
+
+        async def send(message):
+            pass
+
+        scope = {"type": "http", "method": "POST", "path": "/api/plans/test/review/changes",
+                 "headers": [], "query_string": b"include_version=true"}
+        with patch("service.api.request_logging.get_env_or_dotenv", return_value="1"), \
+             patch("service.api.request_logging.write_event", side_effect=lambda kind, value: events.append(value)):
+            await RequestLoggingMiddleware(app)(scope, receive, send)
+        self.assertEqual(len(events), 2)
+        for event in events:
+            self.assertEqual(event["body_bytes"], len(body))
+            self.assertNotIn("body", event)
+            self.assertNotIn("query", event)
+
     async def test_actual_model_payload_and_response_are_separate_and_redacted(self):
         events = []
         def handler(request):

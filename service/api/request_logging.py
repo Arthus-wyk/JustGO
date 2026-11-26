@@ -45,7 +45,10 @@ class RequestLoggingMiddleware:
                 context.reset(token)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        is_review = bool(re.fullmatch(r"/api/plans/[^/]+/planning/(?:assistant(?:/(?:undo|draft|cancel))?|review_changes)/?", scope["path"]))
+        is_review = bool(re.fullmatch(
+            r"/api/plans/[^/]+/(?:planning/(?:assistant(?:/(?:undo|draft|cancel))?|review_changes)"
+            r"|review/(?:changes|recalculate|optimize|confirm))/?", scope["path"],
+        ))
         capture_body = self.capture_body and not is_review
         details = {"call_id": uuid4().hex, "direction": "inbound", "method": scope["method"],
                    "path": scope["path"]}

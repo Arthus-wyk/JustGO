@@ -46,9 +46,9 @@ try {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (request.method() === 'POST' && path.endsWith('/places/search')) searchQueries.push(request.postDataJSON().query);
-    else if (request.method() === 'POST' && path.includes('/planning/')) planningWrites++;
+    else if (request.method() === 'POST' && (path.includes('/planning/') || path.includes('/review/'))) planningWrites++;
     if (request.method() === 'POST' && path.endsWith('/generation')) await submission;
-    const saving = request.method() === 'POST' && path.endsWith('/review_changes');
+    const saving = request.method() === 'POST' && path.endsWith('/review/changes');
     if (recoverReview && saving) recoveryRequests.push(request.postDataJSON());
     const conflict = saving && (staleReview || recoverReview && recoveryRequests.length === 1);
     let recovered;
@@ -85,7 +85,7 @@ try {
         { type: 'time_conflict', severity: 'high', target: 'a1', message: '西湖停留与后续行程冲突。' },
         { type: 'pace_risk', severity: 'medium', target: 2, message: '第二天行程较紧凑。' },
       ] : [], budget: { estimated_total: 0, items: [] } } }
-      : path.endsWith('/planning/confirm') && confirming ? { plan: { ...plan, planning: { ...plan.planning, stage: 'confirmed' } } }
+      : path.endsWith('/review/confirm') && confirming ? { plan: { ...plan, planning: { ...plan.planning, stage: 'confirmed' } } }
       : path.endsWith('/planning/map') ? { points: [] }
       : path === '/api/plans/upload' ? { plan, plan_version: recoverReview ? 'v2' : 'v1' }
       : { plans: [plan] });
@@ -130,6 +130,7 @@ try {
   const upload = page.getByLabel('攻略图片');
   assert.equal(await upload.isEnabled(), true);
   await upload.setInputFiles({ name: 'guide.png', mimeType: 'image/png', buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64') });
+  await page.locator('.guide-advanced > summary').click();
   await page.getByLabel('模型', { exact: true }).selectOption(qwenModel);
   const submitted = page.waitForRequest(request => request.url().endsWith('/generation') && request.method() === 'POST');
   await page.getByRole('button', { name: '生成每日行程' }).click();
@@ -211,9 +212,9 @@ try {
   assert.equal(await page.locator('#review-a1 .review-drag-handle').getAttribute('draggable'), 'true');
   assert.equal(await page.locator('#review-a1 img[draggable="true"]').count(), 0);
   await page.locator('#review-a1').getByText('西湖停留与后续行程冲突。').waitFor();
-  await page.getByRole('button', { name: /第 2 天.*1 条提示/ }).click();
+  await page.getByRole('button', { name: /第 2 天.*1 提示/ }).click();
   await page.getByText('第二天行程较紧凑。', { exact: true }).waitFor();
-  await page.getByRole('button', { name: /第 1 天.*1 条提示/ }).click();
+  await page.getByRole('button', { name: /第 1 天.*1 提示/ }).click();
   await page.locator('#review-a1').getByText('停留信息', { exact: false }).click();
   await duration.fill('70');
   await duration.fill('');
@@ -266,7 +267,7 @@ try {
   assert.equal(await duration.inputValue(), '80');
   assert.equal(planningWrites, beforeSave);
   staleReview = true;
-  const queuedSave = page.waitForRequest(request => request.url().includes('/planning/review_changes') && request.method() === 'POST');
+  const queuedSave = page.waitForRequest(request => request.url().includes('/review/changes') && request.method() === 'POST');
   await page.getByRole('button', { name: '保存所有修改' }).click();
   const saved = (await queuedSave).postDataJSON();
   assert.ok(saved.operations.some(operation => operation.action === 'day_departure' && operation.payload.time === '08:40'));

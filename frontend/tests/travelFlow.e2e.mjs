@@ -11,22 +11,29 @@ try {
   await page.route('**/*', route => new URL(route.request().url()).origin === origin
     ? route.continue() : route.abort());
   page.setDefaultTimeout(15000);
+  const postResponse = suffix => page.waitForResponse(response =>
+    response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith(suffix));
   const date = new Date();
   date.setUTCDate(date.getUTCDate() + 30);
   await page.goto(`${origin}/plans/new`);
   for (const [label, value] of Object.entries({
     目的地: '杭州', 出发城市: '上海', 出发日期: date.toISOString().slice(0, 10),
-    人数: '2', 总预算: '5000',
+    人数: '2',
   })) {
     await page.getByLabel(label, { exact: true }).fill(value);
   }
+  await page.getByPlaceholder('选填，可稍后补充').fill('5000');
+  const refreshed = postResponse('/planning/transport-options/refresh');
   await page.getByRole('button', { name: '创建行程，选择交通' }).click();
+  assert.ok((await refreshed).ok());
   await page.locator('#transport-outbound').waitFor();
   for (const [label, direction] of [['去程', 'outbound'], ['返程', 'return']]) {
     await page.getByLabel(`${label}交通工具`).selectOption('train');
     await page.locator(`#transport-${direction}`).getByRole('radio').first().check();
   }
+  const selected = postResponse('/planning/transport-options/select');
   await page.getByRole('button', { name: '确认交通，继续' }).click();
+  assert.ok((await selected).ok());
   await page.getByLabel('攻略文字').fill('第一天游览西湖，第二天参观灵隐寺，住湖畔酒店。');
   await page.getByRole('button', { name: '生成每日行程' }).click();
   const next = await Promise.race([
@@ -60,7 +67,7 @@ try {
   const minutes = String(visits[0].duration_minutes + 5);
   await stop.getByText('调整停留信息', { exact: true }).click();
   const saved = page.waitForResponse(response =>
-    new URL(response.url()).pathname.endsWith('/planning/review_changes')
+    new URL(response.url()).pathname.endsWith('/review/changes')
     && response.request().method() === 'POST');
   await duration.fill(minutes);
   await duration.blur();
@@ -122,13 +129,23 @@ try {
   const restoredActivity = (await get('')).plan;
   assert.deepEqual({ ...restoredActivity, updated_at: beforeActivityEdit.updated_at }, beforeActivityEdit);
   await page.getByRole('button', { name: '关闭聊天' }).click();
+  const confirmation = postResponse('/review/confirm');
   await page.getByRole('button', { name: '确认并生成行程单' }).click();
+  assert.ok((await confirmation).ok());
   await page.waitForURL('**/sheet');
   await page.getByRole('heading', { name: /杭州.*路书/ }).waitFor();
   const confirmed = (await get('')).plan;
   assert.equal(confirmed.planning.stage, 'confirmed');
   assert.equal(confirmed.itinerary.find(item => item.item_id === visits[0].item_id).duration_minutes, Number(minutes));
   assert.equal((await get('/sheet')).sheet.days.length, 3);
+
+  const purchaseRow = page.locator('.guided-purchase').first();
+  await purchaseRow.getByPlaceholder('实际总价').fill('123.45');
+  const purchase = postResponse('/purchases');
+  await purchaseRow.getByRole('button', { name: '标记已购买' }).click();
+  assert.ok((await purchase).ok());
+  await purchaseRow.getByRole('button', { name: '更新已购价格' }).waitFor();
+  assert.equal((await get('/sheet')).sheet.budget.paid_total, 123.45);
 
 } finally {
   await browser.close();
