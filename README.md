@@ -79,7 +79,7 @@ flowchart TB
 
 高德请求使用 MySQL 缓存：POI、地理编码和静态地图缓存 30 天，路线缓存 24 小时；失败和空搜索结果不缓存。地图图片通过后端引用访问，不向前端暴露 Web 服务密钥。路线缓存可能滞后于实时路况。
 
-POI 照片链接和审核地点详情支持可选 Redis 缓存。安装依赖后，在 `.env` 中设置 `TRAVEL_POI_REDIS_ENABLED=1` 和 `TRAVEL_POI_REDIS_URL=redis://127.0.0.1:6379/0`，启动 API 和 Worker 前确保 Redis 可访问。托管 Redis 可使用 `rediss://` 并通过环境变量提供认证信息。其他设置见 `.env.example`。不同环境使用不同的 `TRAVEL_POI_REDIS_PREFIX`。关闭开关并重启进程即可回退到 MySQL 缓存。Redis 不可用时查询自动回退；照片 URL 的有效性由上游决定。
+POI 照片链接和审核地点详情使用 Redis 缓存。若 Redis 在运行中暂时断连，查询会回退到 MySQL 或上游地图服务。照片 URL 的有效性由上游决定。连接配置见下方「Redis 缓存与生成唤醒」。
 
 ### 费用与推荐：说明依据，也说明不知道的部分
 
@@ -119,7 +119,7 @@ POI 照片链接和审核地点详情支持可选 Redis 缓存。安装依赖后
 
 ### 环境准备
 
-- Python 3.10+、[uv](https://docs.astral.sh/uv/)、可连接且有建库建表权限的 MySQL。
+- Python 3.10+、[uv](https://docs.astral.sh/uv/)、可连接且有建库建表权限的 MySQL，以及可连接的 Redis。
 - 网页端需要满足 Vite 7 要求的 Node.js（20.19+ 或 22.12+）和 npm。
 - 模型服务需要支持所选模型及相应的工具调用、结构化输出；地图能力需要高德 Web 服务 Key。
 
@@ -152,7 +152,7 @@ $env:TRAVEL_DB_PASSWORD = "your-password"
 $env:TRAVEL_DB_NAME = "custom_travel_planner"
 ```
 
-服务会按需初始化数据库及相关表。请显式配置自己的数据库密码，并确认账号权限。
+API 和生成 Worker 启动时会先探测 Redis，再按需初始化数据库、行程基础表和三类小红书候选表。旧候选表缺少的非身份列和查询索引会增量补齐。缺少有效定位或有效期的旧行会保留，待重新定位并写入后才进入可复用候选池。遇到无法推断的旧身份或不兼容的列定义时，启动会报告对应表或列。请显式配置自己的数据库密码，并确认账号可建库、建表和增量迁移。
 
 ### 启动网页
 
@@ -168,19 +168,20 @@ uv run python -m service.travel.generation_worker
 
 至少运行一个 Worker 才能处理攻略生成；需要故障接手时，在不同进程或机器运行至少两个 Worker，连接同一 MySQL。Worker 失联后约 30 秒可由其他 Worker 从最近阶段继续；正在执行的模型或地图请求可能重新调用并产生费用。MySQL 或外部服务不可用时任务不能保证立即继续。部署前请保护数据库中的攻略输入和图片；任务终止后会删除 Worker 输入记录。
 
-### Redis 生成队列
+### Redis 缓存与生成唤醒
 
-攻略生成可使用 Redis 列表唤醒空闲 Worker。API 在 MySQL 提交新任务后推送一个信号。Worker 收到信号后仍通过 MySQL 领取任务，并使用现有租约和检查点恢复执行。信号只含固定标记，队列最多保留 64 条信号，空闲 60 秒后过期。Redis 正常时，Worker 每次阻塞等待最多 3 秒就重新查库。Redis 连接或读取失败后，Worker 等待 1 秒再查库。
-
-在 API 和所有生成 Worker 的 `.env` 中填入同一组配置并重启进程。已有本机 Redis 实例可以直接使用。不同环境用不同的前缀。
+API 和所有生成 Worker 需要可连接的 Redis。启动前在各进程的 `.env` 中填入同一组地址和键前缀。不同环境用不同的前缀，托管 Redis 可使用 `rediss://`。
 
 ```dotenv
-TRAVEL_GENERATION_QUEUE_ENABLED=1
-TRAVEL_GENERATION_QUEUE_REDIS_URL=redis://127.0.0.1:6379/0
-TRAVEL_GENERATION_QUEUE_PREFIX=travel-planner
+TRAVEL_REDIS_URL=redis://127.0.0.1:6379/0
+TRAVEL_REDIS_PREFIX=travel-planner
 ```
 
-默认关闭。将开关设为 `0` 并重启即可恢复原轮询。每个 Worker 同时处理一个生成任务。增加 Worker 数量前，先测量排队时间并核对模型和高德配额。队列作用于攻略生成，普通 HTTP 查询继续同步响应。
+旧的 `TRAVEL_POI_REDIS_ENABLED` 和 `TRAVEL_GENERATION_QUEUE_ENABLED` 开关已移除。统一配置缺省时会读取旧地址和键前缀。两处旧地址不同时，需要用 `TRAVEL_REDIS_URL` 指定共用实例。
+
+API 提交 MySQL 任务后通过 Redis 唤醒空闲 Worker，MySQL 继续负责领取任务、租约和检查点。Redis 最多保留 64 条唤醒信号，空闲 60 秒后过期。Worker 最多等待 3 秒就重新查 MySQL，运行中 Redis 连接失败时等待 1 秒后重查。每个 Worker 同时处理一个任务。
+
+`TRAVEL_XHS_GENERATION=off` 停止接收新的自动任务并让已入队任务继续运行。`abort` 会在自动图的节点边界或提交前停止在途任务，保留原行程。采集和排程节点接入验收后，可以设为 `on` 开放入口。手动导入走原有生成入口。
 
 升级时先停止所有旧版 API 进程并等待其后台生成任务退出，再启动新版 API 和 Worker；不要混用旧版进程和新版 Worker。旧版未完成任务会标记失败，需要重新提交。
 
@@ -291,6 +292,14 @@ uv run python -m pytest --continue-on-collection-errors      # 收集出错时�
 
 多数后端用例使用替身；部分 MySQL 用例仅在指定隔离数据库环境变量时启用，默认跳过。不要将这些变量指向生产库。`tests/travel_e2e.py` 等浏览器脚本不是 pytest 自动收集的用例，需要按照验证说明单独运行。
 
-当前工作区全量测试尚未通过：`test_review_agent_workflow.py` 和 `test_review_search.py` 引用已移除的审核助手接口，pytest 默认会在收集时报错。其他历史失败及验证进展见 [项目问题与解决笔记](docs/项目问题与解决笔记.md)；不要把局部测试通过当作全量通过。
+候选存储验收使用本机隔离实例。设置 `TRAVEL_STORAGE_TEST_MYSQL_PORT`、可选的 `TRAVEL_STORAGE_TEST_MYSQL_USER` 和 `TRAVEL_STORAGE_TEST_MYSQL_PASSWORD`，并设置 `TRAVEL_STORAGE_TEST_REDIS_URL`。然后运行 `uv run python -m pytest tests/test_xhs_candidate_storage.py -q`。测试会创建并删除随机命名的测试库。
+
+自动攻略餐前阶段可运行 `uv run python -m pytest tests/test_xhs_pre_meal.py -q` 验收。用例通过小红书、高德和模型的录制回放运行到 `xhs_pre_meal_route_audit`，并检查火车与飞机的场站缓冲、酒店存取行李、营业时间、备选池和审核餐窗。正式生成任务会继续进入排餐阶段，完整图执行成功后才写入待审核计划。
+
+自动攻略按午餐、晚餐顺序安排正餐。午餐插入后重算当天后续节点，再从新时间轴挑选晚餐锚点。阶段 3 可运行 `uv run python -m pytest tests/test_xhs_dining_photos.py -q` 验收，设置 `TRAVEL_STORAGE_TEST_REDIS_URL` 后也会执行多消费者测试。
+
+自动计划提交后，同一个生成 Worker 会在后台补图。审核页优先显示本地实景图，未就绪时显示持久化的高德图片或占位图。补图队列和独立搜图接口共用 30 秒冷却，Cookie 风控会临时暂停搜图。图片文件写入 `data/photo_cache/`，API 与 Worker 分开运行时需要共享该目录；多实例必须接入同一 Redis 命名空间。
+
+仓库仍有历史回归失败，涉及部分手动攻略旧断言和审核模块依赖边界。相关记录见 [项目问题与解决笔记](docs/项目问题与解决笔记.md)。定向回归的结果只覆盖对应测试范围。
 
 浏览器端到端场景见 [frontend/tests](frontend/tests/) 和 [旅行规划验证说明](.agents/skills/verify-travel-planner/SKILL.md)。单元测试和替身不能代替 MySQL、模型供应商及高德的真实服务联调；真实服务测试的范围和限制见 [测试报告](docs/台湾行程真实API测试报告-2026-11-20.md)。

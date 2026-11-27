@@ -1,16 +1,14 @@
-"""Optional Redis cache for validated public POI data."""
+"""经过校验的公共 POI 数据缓存。"""
 from __future__ import annotations
 
 import json
 import logging
 from functools import lru_cache
-from urllib.parse import urlsplit
 
 import redis
-from redis.backoff import NoBackoff
-from redis.retry import Retry
 
 from service.config import get_env_or_dotenv
+from service.storage.redis_cache import connect_redis, redis_prefix
 from service.utils.replay_hooks import amap_interceptor
 
 logger = logging.getLogger(__name__)
@@ -18,34 +16,27 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def _client():
-    if get_env_or_dotenv("TRAVEL_POI_REDIS_ENABLED", "0") != "1":
-        return None
-    url = get_env_or_dotenv("TRAVEL_POI_REDIS_URL", "")
+    # 启动阶段已统一校验 Redis，POI 请求仍沿用毫秒级预算，
+    # Redis 运行中故障时交给现有 MySQL 或地图查询回退路径处理。
     try:
-        timeout = int(get_env_or_dotenv("TRAVEL_POI_REDIS_TIMEOUT_MS", "50")) / 1000
-        if not url.startswith(("redis://", "rediss://")) or urlsplit(url).query or timeout <= 0:
-            raise ValueError("invalid cache settings")
-        return redis.Redis.from_url(url, socket_timeout=timeout, socket_connect_timeout=timeout,
-                                    max_connections=32, retry=Retry(NoBackoff(), 0))
+        timeout_ms = int(get_env_or_dotenv("TRAVEL_POI_REDIS_TIMEOUT_MS", "50"))
     except (ValueError, TypeError):
-        logger.warning("Invalid POI Redis configuration")
-        return None
+        timeout_ms = 50
+    timeout = (timeout_ms if timeout_ms > 0 else 50) / 1000
+    return connect_redis(timeout=timeout, connect_timeout=timeout)
 
 
 def _key(kind, poi_id):
-    prefix = get_env_or_dotenv("TRAVEL_POI_REDIS_PREFIX", "travel-planner")
+    prefix = redis_prefix("TRAVEL_POI_REDIS_PREFIX")
     return f"{prefix}:poi:v1:{kind}:{poi_id}"
 
 
 def read_poi_cache(kind, poi_id):
     if amap_interceptor.get() is not None:
         return "bypass", None
-    client = _client()
-    if client is None:
-        return "bypass", None
     try:
-        data = client.get(_key(kind, poi_id))
-    except redis.RedisError:
+        data = _client().get(_key(kind, poi_id))
+    except (redis.RedisError, OSError, ValueError):
         logger.warning("POI Redis read failed")
         return "error", None
     if data is None:
@@ -59,12 +50,9 @@ def read_poi_cache(kind, poi_id):
 def write_poi_cache(kind, poi_id, value, *, ttl_seconds):
     if amap_interceptor.get() is not None or ttl_seconds <= 0:
         return
-    client = _client()
-    if client is None:
-        return
     try:
-        client.set(_key(kind, poi_id), json.dumps(value, ensure_ascii=False), ex=ttl_seconds)
-    except redis.RedisError:
+        _client().set(_key(kind, poi_id), json.dumps(value, ensure_ascii=False), ex=ttl_seconds)
+    except (redis.RedisError, OSError, ValueError):
         logger.warning("POI Redis write failed")
 
 

@@ -6,13 +6,14 @@ from service import config
 from service.integrations.travel_amap import amap_available, retry_amap_call
 from service.mcp.server import amap_compute_route
 from service.travel.parallel import ordered_parallel
-from service.travel.itinerary_audit import is_main_meal, meal_types
+from service.travel.itinerary_audit import is_main_meal, is_xhs_auto, meal_types
+from service.travel.local_route import choose_local_route
 from service.travel.reorder import optimize_itinerary
-from service.travel.planning import apply_route_times
+from service.travel.planning import _start_minutes, apply_route_times
 from agent.planning.schemas.state import PlanningState
 
 
-def _resolve_route(route, origin, destination, action):
+def _resolve_route(route, origin, destination, action, *, departure=None):
     from service.utils.request_log import context
 
     route = route.copy()
@@ -32,13 +33,15 @@ def _resolve_route(route, origin, destination, action):
         return route
 
     def waypoint(item, arriving=False):
-        if arriving and item.get("arrival_location"):
+        if arriving and item.get("arrival_location") and not item.get("arrival_place"):
             return item["arrival_location"]
-        place = item.get("place") or {}
+        place = (item.get("arrival_place") if arriving and item.get("arrival_location") else item.get("place")) or {}
         return f"{place['longitude']},{place['latitude']}" if place else item["location"]
+    points = [waypoint(origin, arriving=True), waypoint(destination)]
+    if points[0] == points[1] and action == "xhs_auto":
+        return {**route, "duration_minutes": 0, "source": "same_place", "legs": []}
     choices = []
     errors = []
-    points = [waypoint(origin, arriving=True), waypoint(destination)]
     options = dict(route.get("route_options") or {}) if route.get("route_options_key") == points else {}
     refresh = {"refresh": True} if action == "optimize_routes" else {}
     if refresh:
@@ -83,7 +86,10 @@ def _resolve_route(route, origin, destination, action):
         route.update(source="provisional_estimate", duration_minutes=30, legs=[], error="；".join(errors))
         route.pop("fare", None)
         return route
-    seconds, mode, result = min(choices, key=lambda x: x[0])
+    if departure is None and action == "xhs_auto":
+        departure = _start_minutes(origin) + origin.get("duration_minutes", 0)
+    seconds, mode, result = (choose_local_route(choices, departure) if departure is not None and not route.get("mode_locked")
+                             else min(choices, key=lambda x: x[0]))
     route.update(travel_mode=mode, duration_minutes=(int(seconds) + 59) // 60,
                  distance_meters=result.get("distance_meters"), source="高德地图",
                  legs=result.get("legs", []))
@@ -104,6 +110,7 @@ def route_agent(state: PlanningState) -> dict:
     """并行查询相邻路段，汇总后更新行程时间。"""
     plan = state["plan"]
     action = state["action"]
+    auto = is_xhs_auto(plan)
     types = meal_types(plan)
     explicit = action == "optimize_routes"
     if explicit or (amap_available() and action == "generate_from_guide"
@@ -116,7 +123,10 @@ def route_agent(state: PlanningState) -> dict:
             previous = old.get(pair, {})
             if previous.get("mode_locked"):
                 route.update(mode_locked=True, travel_mode=previous["travel_mode"])
-            return _resolve_route(route, origin, destination, "optimize_routes" if explicit else action)
+            departure = (_start_minutes(origin) + origin.get("duration_minutes", 0) + origin.get("exit_buffer", 0)
+                         if auto and origin.get("time_of_day") else None)
+            return _resolve_route(route, origin, destination, "optimize_routes" if explicit else action,
+                                  **({"departure": departure} if departure is not None else {}))
 
         if amap_available():
             optimized, message = optimize_itinerary(plan, candidate)

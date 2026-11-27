@@ -4,7 +4,9 @@ import threading
 from uuid import uuid4
 
 from service.storage import generation_queue, planning_jobs
+from service.storage.travel_db import initialize_generation_storage
 from service.travel.generation_jobs import execute_claimed_job
+from service.travel.xhs_photos import run_photo_consumer
 from observability import flush, span
 from observability.context import use_trace_context
 
@@ -29,11 +31,23 @@ def _heartbeat(lease, stop):
 
 
 def run_worker(stop=None):
+    """校验基础设施后并行启动生成和补图，退出时通知后台线程停止领取。"""
     stop = stop or threading.Event()
     worker_id = uuid4().hex
+    photo_stop = threading.Event()
+    photo_thread = None
     try:
+        # 领取任务前与 API 做同样的检查。启动异常直接退出，避免落入循环不断重试。
+        initialize_generation_storage()
+        # 图片网络请求可能比停止等待长，守护线程离开后 Redis 租约负责未完成任务的恢复。
+        photo_thread = threading.Thread(target=run_photo_consumer, args=(photo_stop,), daemon=True,
+                                        name="xhs-photo-consumer")
+        photo_thread.start()
         _run_worker_loop(stop, worker_id)
     finally:
+        photo_stop.set()
+        if photo_thread is not None and photo_thread.ident is not None:
+            photo_thread.join(timeout=2)
         flush()
 
 

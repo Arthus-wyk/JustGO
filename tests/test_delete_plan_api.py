@@ -9,7 +9,8 @@ from service.api import server
 
 class DeletePlanApiTests(unittest.TestCase):
     def test_delete_plan_and_missing_plan(self):
-        with patch.object(server, "delete_plan", side_effect=[(1, None), (0, None)]) as delete:
+        with patch.object(server, "initialize_generation_storage"), \
+             patch.object(server, "delete_plan", side_effect=[(1, None), (0, None)]) as delete:
             with TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
                 response = client.delete("/api/plans/trip-1")
                 self.assertEqual(response.status_code, 200)

@@ -172,7 +172,8 @@ class MapReviewTests(unittest.TestCase):
             plans[updated["plan_id"]] = updated
 
         with patch.object(server, "get_plan", side_effect=lambda key: (deepcopy(plans.get(key)), None)), patch.object(server, "save_plan", side_effect=save_plan), patch.object(server, "amap_search_places", return_value={"success": True, "places": [{"place_id": "B1"}]}), patch.object(server, "read_map_cache", return_value="data:image/png;base64," + base64.b64encode(b"image").decode()), patch("service.config.AMAP_API_KEY", ""):
-            with TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
+            with patch.object(server, "initialize_generation_storage"), \
+                 TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
                 result = client.post("/api/plans/map-test/planning/places/search", json={"query": "西湖"})
                 self.assertEqual(result.json()["places"][0]["place_id"], "B1")
                 self.assertEqual(client.post("/api/plans/map-test/planning/places/search", json={"query": ""}).status_code, 400)

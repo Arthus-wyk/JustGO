@@ -123,7 +123,7 @@ class GuidedPlanningTests(unittest.TestCase):
             "return": next(x["id"] for x in candidates if x["direction"] == "return"),
             "hotel": None,
         })
-        self.assertIsNone(selected["planning"]["selected_hotel"])
+        self.assertEqual(selected["planning"]["selected_hotel"], [])
 
     def test_selection_accepts_only_returned_candidates(self):
         plan = planning.build_candidates(planning.create_draft(FORM, "trip-1"))
@@ -134,7 +134,7 @@ class GuidedPlanningTests(unittest.TestCase):
             "return": next(item["id"] for item in candidates if item["direction"] == "return"),
             "hotel": hotel["id"],
         })
-        self.assertEqual(selected["planning"]["selected_hotel"], hotel["id"])
+        self.assertEqual(selected["planning"]["selected_hotel"], [hotel["id"]])
         with self.assertRaises(ValueError):
             planning.select_candidates(plan, {"outbound": "fake", "return": "fake", "hotel": "fake"})
 

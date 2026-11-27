@@ -120,7 +120,8 @@ class RuntimeLogApiTests(unittest.TestCase):
             transcript = TranscriptLogger(Path.cwd(), session_id='test-chat')
             with trace_run(transcript, model='test', text='find this') as run:
                 run.finish('completed', 'answer')
-            with TestClient(create_app(Path('mcp_server.py'), 'test'), base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
+            with patch("service.api.server.initialize_generation_storage"), \
+                 TestClient(create_app(Path('mcp_server.py'), 'test'), base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
                     response = client.get('/api/logs/runs?conversation_id=test-chat')
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.json()['runs'][0]['input'], 'find this')

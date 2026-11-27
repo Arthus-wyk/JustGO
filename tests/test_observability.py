@@ -709,7 +709,8 @@ class ObservabilityTests(unittest.TestCase):
         async def lifecycle():
             async with app.router.lifespan_context(app):
                 pass
-        with patch("service.api.server.flush_observability") as flush:
+        with patch("service.api.server.initialize_generation_storage"), \
+             patch("service.api.server.flush_observability") as flush:
             asyncio.run(lifecycle())
         flush.assert_called_once_with()
 
@@ -894,3 +895,216 @@ class ObservabilityTests(unittest.TestCase):
              patch.object(generation_jobs, "run_planning_action", side_effect=RuntimeError("boom")):
             generation_jobs.execute_job("p1", "j1", plan, {}, retry=False, lease=lease, _observation=Recorder())
         self.assertIn({"level": "WARNING", "metadata": {"status": "lease_lost"}}, updates)
+
+    def test_xhs_generation_passes_callback_and_records_agent_node_and_route_spans(self):
+        from agent.planning.runtime import xhs_graph
+        from agent.planning.runtime.context import generation_job_id
+        from service.utils.request_log import context as log_context
+
+        records = []
+        observed_contexts = []
+
+        class RecordingBackend:
+            def callback(self):
+                return "xhs-callback"
+
+            def start(self, name, **kwargs):
+                class Observation:
+                    def __enter__(self):
+                        records.append((name, kwargs))
+                        return self
+
+                    def update(self, **values):
+                        records.append((f"{name}:update", values))
+
+                    def __exit__(self, *args):
+                        pass
+                return Observation()
+
+        class SpyGraph:
+            def __init__(self, inner):
+                self.inner = inner
+                self.config = None
+
+            def stream(self, state, stream_mode="values", config=None):
+                self.config = config
+                return self.inner.stream(state, stream_mode=stream_mode)
+
+        def capture_stage(name):
+            def handler(state):
+                observed_contexts.append((name, dict(log_context.get())))
+                if name == "xhs_pre_meal_route_audit" and not state.get("cache_hit"):
+                    return {"refresh_harvest": True, "cache_hit": True}
+                if name == "xhs_harvest" and state.get("refresh_harvest"):
+                    return {"refresh_harvest": False}
+                return {}
+            return handler
+
+        handlers = {stage: capture_stage(stage) for stage in xhs_graph.XHS_STAGES[1:]}
+        spy = SpyGraph(xhs_graph.build_xhs_graph(handlers))
+        configure(RecordingBackend())
+        progress_events = []
+        job_token = generation_job_id.set("job-xhs-1")
+        try:
+            with patch.object(xhs_graph, "XHS_GRAPH", spy):
+                result = xhs_graph.run_xhs_generation(
+                    {"plan_id": "plan-xhs-1"},
+                    {},
+                    progress=lambda stage, state: progress_events.append(stage),
+                    resume={
+                        "plan": {"plan_id": "plan-xhs-1"},
+                        "trace": ["xhs_coordinator"],
+                        "resume_stage": "xhs_pre_meal_route_audit",
+                    },
+                    stop_after="xhs_pre_meal_route_audit",
+                )
+        finally:
+            generation_job_id.reset(job_token)
+
+        self.assertEqual(spy.config, {"callbacks": ["xhs-callback"]})
+        self.assertEqual(log_context.get(), {})
+        self.assertIn(("xhs_pre_meal_route_audit", {"stage": "xhs_pre_meal_route_audit", "job_id": "job-xhs-1", "plan_id": "plan-xhs-1"}),
+                      observed_contexts)
+        self.assertEqual(records[0][0], "xhs_planning_agent")
+        self.assertEqual(records[0][1]["kind"], "agent")
+        self.assertEqual(records[0][1]["metadata"], {"task_id": "job-xhs-1", "plan_id": "plan-xhs-1"})
+        route_updates = [values["metadata"] for event, values in records if event == "graph_route:update"]
+        self.assertIn({"stage": "start", "route": "xhs_pre_meal_route_audit"}, route_updates)
+        self.assertIn({"stage": "xhs_pre_meal_route_audit", "route": "xhs_harvest"}, route_updates)
+        self.assertIn({"stage": "xhs_pre_meal_route_audit", "route": "__end__"}, route_updates)
+        node_stages = [kwargs["metadata"]["stage"] for event, kwargs in records if event == "node_attempt"]
+        self.assertIn("xhs_pre_meal_route_audit", node_stages)
+        self.assertIn("xhs_harvest", node_stages)
+        self.assertEqual(records[-1][0], "xhs_planning_agent:update")
+        self.assertEqual(records[-1][1]["output"], result)
+        self.assertEqual(records[-1][1]["metadata"], {"status": "completed"})
+        self.assertEqual(progress_events[-1], "xhs_pre_meal_route_audit")
+
+    def test_xhs_graph_node_failure_logs_error_and_marks_spans_without_hiding_exception(self):
+        from agent.planning.runtime import xhs_graph
+        from service.utils.request_log import context as log_context
+
+        updates = []
+
+        class RecordingBackend:
+            def start(self, name, **kwargs):
+                class Observation:
+                    def __enter__(self):
+                        return self
+
+                    def update(self, **values):
+                        updates.append((name, values))
+
+                    def __exit__(self, *args):
+                        pass
+                return Observation()
+
+        def failing(state):
+            raise ValueError("PRIVATE_XHS_ERROR")
+
+        handlers = {stage: (failing if stage == "xhs_mount_dining" else lambda state: {})
+                    for stage in xhs_graph.XHS_STAGES[1:]}
+        configure(RecordingBackend())
+        with patch.object(xhs_graph, "XHS_GRAPH", xhs_graph.build_xhs_graph(handlers)), \
+             patch("service.utils.request_log.log_error") as mock_log_error:
+            with self.assertRaisesRegex(ValueError, "PRIVATE_XHS_ERROR"):
+                xhs_graph.run_xhs_generation(
+                    {"plan_id": "plan-err"},
+                    {},
+                    progress=lambda *_: None,
+                    resume={"plan": {"plan_id": "plan-err"}, "trace": [], "resume_stage": "xhs_mount_dining"},
+                )
+
+        self.assertEqual(log_context.get(), {})
+        mock_log_error.assert_called_once()
+        self.assertIn(("node_attempt", {"level": "ERROR", "status_message": "ValueError"}), updates)
+        self.assertIn(("xhs_planning_agent", {"level": "ERROR", "status_message": "ValueError"}), updates)
+
+    def test_xhs_graph_fail_open_when_monitoring_backend_breaks(self):
+        from agent.planning.runtime import xhs_graph
+
+        class BrokenBackend:
+            def callback(self):
+                raise RuntimeError("callback offline")
+
+            def start(self, *args, **kwargs):
+                raise RuntimeError("span offline")
+
+        handlers = {stage: lambda state: {} for stage in xhs_graph.XHS_STAGES[1:]}
+        configure(BrokenBackend())
+        events = []
+        with patch.object(xhs_graph, "XHS_GRAPH", xhs_graph.build_xhs_graph(handlers)):
+            result = xhs_graph.run_xhs_generation(
+                {"plan_id": "plan-ok"},
+                {},
+                progress=lambda stage, state: events.append(stage),
+                resume={"plan": {"plan_id": "plan-ok"}, "trace": [], "resume_stage": "xhs_final_audit"},
+            )
+        self.assertEqual(events, ["xhs_final_audit"])
+        self.assertEqual(result["trace"], ["xhs_final_audit"])
+
+    def test_xhs_graph_real_langfuse_trace_links_nested_model_and_masks_content(self):
+        from types import SimpleNamespace
+        from uuid import uuid4
+        from langfuse import Langfuse
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from agent.planning.runtime import xhs_graph
+        from observability.langfuse_backend import LangfuseBackend, mask_exported_spans
+        from observability.model import observe_model_call
+
+        exporter, provider = InMemorySpanExporter(), TracerProvider()
+        backend = LangfuseBackend.__new__(LangfuseBackend)
+        backend.public_key = uuid4().hex
+        backend.capture_content = False
+        backend.client = Langfuse(
+            public_key=backend.public_key,
+            secret_key="test",
+            tracer_provider=provider,
+            span_exporter=exporter,
+            flush_at=1,
+            mask_otel_spans=lambda params: mask_exported_spans(params, capture_content=False, max_length=2000),
+        )
+
+        @observe_model_call
+        async def fake_chat(client, **kwargs):
+            return SimpleNamespace(
+                message=SimpleNamespace(content="PRIVATE_NOTE_CONTENT", tool_calls=[]),
+                prompt_eval_count=11,
+                eval_count=5,
+            )
+
+        def harvest_with_model(state):
+            asyncio.run(fake_chat(None, model="test-model", messages=[{"role": "user", "content": "PRIVATE_PROMPT"}]))
+            return {"harvested": [{"name": "PRIVATE_SPOT"}]}
+
+        handlers = {stage: (harvest_with_model if stage == "xhs_harvest" else lambda state: {})
+                    for stage in xhs_graph.XHS_STAGES[1:]}
+        configure(backend)
+        try:
+            with patch.object(xhs_graph, "XHS_GRAPH", xhs_graph.build_xhs_graph(handlers)):
+                xhs_graph.run_xhs_generation(
+                    {"plan_id": "plan-trace"},
+                    {},
+                    progress=lambda *_: None,
+                    resume={"plan": {"plan_id": "plan-trace"}, "trace": [], "resume_stage": "xhs_harvest"},
+                    stop_after="xhs_pre_meal_route_audit",
+                )
+            backend.flush()
+            spans = list(exporter.get_finished_spans())
+            by_name = {}
+            for item in spans:
+                by_name.setdefault(item.name, []).append(item)
+            self.assertIn("xhs_planning_agent", by_name)
+            self.assertIn("node_attempt", by_name)
+            self.assertIn("graph_route", by_name)
+            self.assertIn("model_request", by_name)
+            agent_span = by_name["xhs_planning_agent"][0]
+            model_span = by_name["model_request"][0]
+            self.assertEqual(model_span.context.trace_id, agent_span.context.trace_id)
+            exported = repr([dict(item.attributes) for item in spans])
+            self.assertNotIn("PRIVATE_NOTE_CONTENT", exported)
+            self.assertNotIn("PRIVATE_PROMPT", exported)
+            self.assertNotIn("PRIVATE_SPOT", exported)
+        finally:
+            provider.shutdown()

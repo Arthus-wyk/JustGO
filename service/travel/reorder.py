@@ -2,10 +2,13 @@
 
 from collections import defaultdict
 from copy import deepcopy
+from datetime import date, timedelta
 from functools import partial
 from itertools import combinations
 
-from service.travel.itinerary_audit import MEAL_GAP, MEAL_WINDOWS, is_main_meal, meal_types
+from service.travel.itinerary_audit import AUTO_MEAL_WINDOWS, MEAL_GAP, MEAL_WINDOWS, is_main_meal, is_xhs_auto, meal_types
+from service.travel.local_route import route_for_departure
+from service.travel.opening_hours import opening_rule
 from service.travel.parallel import ordered_parallel
 from service.travel.planning import MOVABLE_CATEGORIES, _minute, _set_start, _start_minutes
 
@@ -34,17 +37,48 @@ def optimize_itinerary(plan, resolve_route, *, preserve_order=False):
             model.add(starts[i] == _start_minutes(item))
 
     types = meal_types(plan)
+    auto = is_xhs_auto(plan)
+    windows = AUTO_MEAL_WINDOWS if auto else MEAL_WINDOWS
     meals = [i for i, item in enumerate(items) if is_main_meal(item, types)]
+    meal_counts = defaultdict(int)
+    for i in meals:
+        meal_counts[items[i]["day"]] += 1
+    meal_penalties = []
     for i in meals:
         evening = model.new_bool_var(f"evening_{i}")
-        for (begin, end), use in zip(MEAL_WINDOWS, (evening.Not(), evening)):
-            model.add(starts[i] >= begin).only_enforce_if(use)
-            model.add(starts[i] + durations[i] <= end).only_enforce_if(use)
+        soft = auto and meal_counts[items[i]["day"]] > 2
+        # 自动计划只约束开餐时刻；三餐以上允许偏离窗口，每 30 分钟计一个罚分。
+        penalty = model.new_int_var(0, 48, f"meal_window_penalty_{i}") if soft else 0
+        if soft:
+            meal_penalties.append(penalty)
+        for (begin, end), use in zip(windows, (evening.Not(), evening)):
+            model.add(starts[i] + 30 * penalty >= begin).only_enforce_if(use)
+            model.add(starts[i] + (0 if auto else durations[i]) <= end + 30 * penalty).only_enforce_if(use)
     absolute = [starts[i] + (item["day"] - 1) * 1440 for i, item in enumerate(items)]
     for i, j in combinations(meals, 2):
         before = model.new_bool_var(f"meal_{i}_before_{j}")
-        model.add(absolute[j] - absolute[i] >= MEAL_GAP).only_enforce_if(before)
-        model.add(absolute[i] - absolute[j] >= MEAL_GAP).only_enforce_if(before.Not())
+        day = items[i]["day"]
+        soft = auto and day == items[j]["day"] and meal_counts[day] > 2
+        penalty = model.new_int_var(0, 8, f"meal_gap_penalty_{i}_{j}") if soft else 0
+        if soft:
+            meal_penalties.append(penalty)
+        model.add(absolute[j] - absolute[i] + 30 * penalty >= MEAL_GAP).only_enforce_if(before)
+        model.add(absolute[i] - absolute[j] + 30 * penalty >= MEAL_GAP).only_enforce_if(before.Not())
+
+    if auto and plan.get("start_date"):
+        start_date = date.fromisoformat(plan["start_date"])
+        for i, item in enumerate(items):
+            if item["category"] not in {"attraction", "food"}:
+                continue
+            rule = opening_rule(item.get("place"), start_date + timedelta(days=item["day"] - 1))
+            if rule is None:
+                continue
+            feasible = [(begin, min(end - durations[i], latest_entry if latest_entry is not None else 1439))
+                        for begin, end, latest_entry in rule]
+            feasible = [(begin, end) for begin, end in feasible if begin <= end]
+            if not feasible:
+                return None, f"{item['title']}当天闭馆或开放时长不足，请调整日期。"
+            model.add_linear_expression_in_domain(starts[i], cp_model.Domain.from_intervals(feasible))
 
     constraints = list(planning.get("guide_constraints", []))
     for activity in planning.get("activities", []):
@@ -119,7 +153,26 @@ def optimize_itinerary(plan, resolve_route, *, preserve_order=False):
             arcs.append((nodes[i], nodes[j], use))
             selected[i, j] = use
             minutes = leg["duration_minutes"]
-            model.add(starts[j] >= starts[i] + durations[i] + minutes).only_enforce_if(use)
+            # 场站缓冲约束连在路段上，固定车次在软餐窗模式下也不可移动。
+            departure = starts[i] + durations[i] + items[i].get("exit_buffer", 0)
+            entry = items[j].get("entry_buffer", 0)
+            if auto:
+                daytime = route_for_departure(leg, 540)["duration_minutes"]
+                nighttime = route_for_departure(leg, 1320)["duration_minutes"]
+                if daytime != nighttime:
+                    # 让求解器按选中路段的出发时刻计入相应耗时，避免先选公交后排到深夜。
+                    active_modes = []
+                    for lower, upper, duration in ((0, 299, nighttime), (300, 1319, daytime), (1320, 1439, nighttime)):
+                        active = model.new_bool_var(f"leg_{i}_{j}_{lower}")
+                        model.add(departure >= lower).only_enforce_if(active)
+                        model.add(departure <= upper).only_enforce_if(active)
+                        model.add(starts[j] >= departure + duration + entry).only_enforce_if(active)
+                        travel_costs.append(duration * active)
+                        active_modes.append(active)
+                    model.add(sum(active_modes) == use)
+                    continue
+                minutes = daytime
+            model.add(starts[j] >= departure + minutes + entry).only_enforce_if(use)
             travel_costs.append(minutes * use)
         if any(not any(node == origin for origin, _, _ in arcs) for node in nodes.values()):
             return None, "部分地点缺少可用的高德路线，已保留原行程。"
@@ -128,7 +181,8 @@ def optimize_itinerary(plan, resolve_route, *, preserve_order=False):
 
     # Travel time takes priority over the daily span, then prefer earlier starts.
     start_weight = 1440 * len(items) + 1
-    model.minimize((1440 * len(days) + 1) * start_weight * sum(travel_costs)
+    daily_weight = (1440 * len(days) + 1) * start_weight
+    model.minimize(daily_weight * (sum(travel_costs) + 30 * sum(meal_penalties))
                    + start_weight * sum(spans) + sum(starts))
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 5
@@ -152,7 +206,8 @@ def optimize_itinerary(plan, resolve_route, *, preserve_order=False):
             if i not in successors:
                 break
             j = successors[i]
-            chosen.append(verified[i, j])
+            departure = _start_minutes(item) + durations[i] + item.get("exit_buffer", 0)
+            chosen.append(route_for_departure(verified[i, j], departure) if auto else verified[i, j])
             i = j
     result.update(itinerary=ordered, routes=chosen)
     result["planning"]["optimized_timetable"] = True

@@ -106,7 +106,8 @@ export function previewSchedule(plan, day) {
       start = item.requested_time ? minutes(item.requested_time) : end + (duration ?? 30);
     }
     previous = item;
-    end = start + (item.duration_minutes || 0);
+    // 班次抵达后还要出站，预览与服务端使用同一段缓冲。
+    end = start + (item.duration_minutes || 0) + (item.exit_buffer || 0);
     const hours = Math.floor(start / 60) % 24;
     return { ...item, time_of_day: [hours, start % 60].map(value => String(value).padStart(2, '0')).join(':'), day_offset: Math.floor(start / 1440) };
   });
@@ -156,10 +157,15 @@ export function applyReviewEdit(plan, action, payload) {
     draft.planning.unscheduled_items = pending.filter(x => x !== item);
     item.day = payload.target_day; item.day_offset = 0; item.manual_pending = item.day == null;
     delete item.requested_time;
+    delete item.pending_reason;
+    delete item.unscheduled_reason;
+    if (item.manual_pending) item.pending_source = 'manual';
+    else delete item.pending_source;
     if (item.manual_pending) draft.planning.unscheduled_items.push(item);
     else {
       const before = draft.itinerary.findIndex(x => x.day > item.day || x.day === item.day &&
-        (x.item_id === payload.before_item_id || !payload.before_item_id && (x.anchor_role === 'end' || x.item_id.endsWith('-return'))));
+        (x.item_id === payload.before_item_id || !payload.before_item_id &&
+          (x.anchor_role === 'end' || x.anchor_role === 'checkout' || x.item_id.endsWith('-return'))));
       draft.itinerary.splice(before < 0 ? draft.itinerary.length : before, 0, item);
     }
   } else if (action === 'update_activity') {

@@ -11,13 +11,20 @@ from typing import Any
 
 from service.storage.travel_db import now
 from service.travel.guide import analyze_guide, split_guide_days
-from service.mcp.server import amap_compute_route
 
 
 PLACE_CATEGORIES = {"attraction", "food", "hotel", "other"}
 MOVABLE_CATEGORIES = {"attraction", "food", "other"}
 TRANSPORT_LABELS = {"train": "火车", "flight": "飞机", "drive": "自驾", "bus": "大巴"}
 _UNSET = object()
+
+
+def selected_hotel_ids(planning: dict) -> list[str]:
+    """统一读取新酒店列表和历史单酒店字符串，保留用户选择的顺序。"""
+    value = planning.get("selected_hotel")
+    if isinstance(value, str):
+        return [value] if value else []
+    return [item for item in value if isinstance(item, str) and item] if isinstance(value, list) else []
 
 
 def _positive_money(value: Any, field: str) -> float:
@@ -101,7 +108,7 @@ def create_draft(form: dict[str, Any], plan_id: str) -> dict[str, Any]:
             "daily_food_per_person": daily_food,
             "daily_local_transit_per_person": daily_transit,
             "transport_candidates": [], "hotel_candidates": [], "activities": [],
-            "selected_transport": {}, "selected_hotel": None, "purchases": [],
+            "selected_transport": {}, "selected_hotel": [], "purchases": [],
             "guide_text": "", "guide_places": [],
         },
     }
@@ -123,7 +130,6 @@ def build_candidates(plan: dict[str, Any], hotel_places: list[dict] | None = Non
         for mode, times, base, spread in (
             ("train", (("07:30", "10:30"), ("09:00", "12:00")) if direction == "outbound" else (("17:00", "20:00"), ("19:00", "22:00")), 120, 280),
             ("flight", (("07:00", "09:00"), ("10:00", "12:00")) if direction == "outbound" else (("17:30", "19:30"), ("19:30", "21:30")), 420, 680),
-            ("bus", (("07:00", "11:00"),) if direction == "outbound" else (("17:00", "21:00"),), 70, 100),
         ):
             for index, (depart, arrive) in enumerate(times, 1):
                 candidates.append({
@@ -133,13 +139,6 @@ def build_candidates(plan: dict[str, Any], hotel_places: list[dict] | None = Non
                     "price_per_person": None, "estimated_total": None,
                     "price_source": "unknown", "cost_unknown": True,
                 })
-        candidates.append({
-            "id": _candidate_id(f"{direction}-drive", start, end, day), "kind": "drive",
-            "direction": direction, "origin": start, "destination": end, "date": day,
-            "depart_time": "07:00" if direction == "outbound" else "17:00",
-            "arrive_time": None, "estimated_total": 0, "price_source": "unknown",
-            "cost_unknown": True, "vehicles": 1,
-        })
     old_transport = {x["id"]: x for x in planning.get("transport_candidates", [])}
     for candidate in candidates:
         if candidate["id"] in old_transport:
@@ -179,30 +178,21 @@ def select_candidates(plan: dict[str, Any], selection: dict[str, str]) -> dict[s
         if not any(item["id"] == selection.get(direction) and item["direction"] == direction for item in transports):
             raise ValueError(f"Invalid {direction} candidate")
     chosen = [next(x for x in transports if x["id"] == selection[d]) for d in ("outbound", "return")]
-    if any(x["kind"] == "drive" for x in chosen):
-        if not all(x["kind"] == "drive" for x in chosen):
-            raise ValueError("自驾需要往返均选择自驾，以便车辆返回")
-        vehicles = selection.get("vehicles", 1)
-        departures = selection.get("drive_departures", {})
-        if isinstance(vehicles, bool) or not isinstance(vehicles, int) or not 1 <= vehicles <= 100 or not isinstance(departures, dict):
-            raise ValueError("车辆数必须为 1–100 的整数")
-        for item in chosen:
-            depart = departures.get(item["direction"], item["depart_time"])
-            _validate_clock(depart)
-            route = amap_compute_route(item["origin"], item["destination"], travel_mode="DRIVE")
-            try:
-                seconds = float(str(route.get("duration", "")).removesuffix("s"))
-                if not route.get("success") or not isfinite(seconds) or seconds <= 0:
-                    raise ValueError
-            except (TypeError, ValueError) as exc:
-                raise ValueError("无法获取自驾时间，请检查高德配置后重试") from exc
-            duration = ceil(seconds / 60)
-            arrival = _minute(depart) + duration
-            if arrival >= 1440:
-                raise ValueError("当前不支持跨日自驾，请提前出发或选择其他交通")
-            item.update(depart_time=depart, arrive_time=_clock(arrival), duration_minutes=duration,
-                        distance_meters=route.get("distance_meters"), vehicles=vehicles,
-                        departure_location=item["origin"], arrival_location=item["destination"])
+    # 旧行程仍可显示历史交通记录。重新选择时仅接受火车和飞机。
+    if any(item["kind"] not in {"train", "flight"} for item in chosen):
+        raise ValueError("请选择火车或飞机作为往返交通")
+    for item, field, shift in zip(chosen, ("arrive_time", "depart_time"), (-1, 1)):
+        if field not in selection:
+            continue
+        value = selection[field]
+        _validate_clock(value)
+        # 保持参考班次时长，以用户指定的时刻为锚点推算另一端。
+        duration = _minute(item["arrive_time"]) - _minute(item["depart_time"])
+        other_time = _minute(value) + shift * duration
+        if duration <= 0 or not 0 <= other_time < 1440:
+            raise ValueError("自定义时刻超出当日参考班次范围")
+        other_field = "depart_time" if field == "arrive_time" else "arrive_time"
+        item.update({field: value, other_field: _clock(other_time)})
     if selection.get("hotel") and hotels:
         if not any(item["id"] == selection.get("hotel") for item in hotels):
             raise ValueError("Invalid hotel candidate")
@@ -210,7 +200,7 @@ def select_candidates(plan: dict[str, Any], selection: dict[str, str]) -> dict[s
         raise ValueError("A day trip has no hotel candidate")
     planning["selected_transport"] = {direction: selection[direction] for direction in ("outbound", "return")}
     if "hotel" in selection:
-        planning["selected_hotel"] = selection.get("hotel") or None
+        planning["selected_hotel"] = [selection["hotel"]] if selection.get("hotel") else []
     planning["stage"] = "activities"
     planning["needs_replan"] = bool(updated.get("itinerary"))
     return updated
@@ -222,9 +212,9 @@ def build_hotel_activities(plan: dict, hotel_places: list[dict] | None = None) -
     state = updated["planning"]
     hotels = build_candidates(updated, hotel_places)["planning"]["hotel_candidates"]
     previous_hotels = {x["id"]: x for x in state.get("hotel_candidates", [])}
-    selected = state.get("selected_hotel")
-    if selected in previous_hotels and selected not in {x["id"] for x in hotels}:
-        hotels.append(previous_hotels[selected])
+    current_ids = {item["id"] for item in hotels}
+    hotels.extend(previous_hotels[ref] for ref in selected_hotel_ids(state)
+                  if ref in previous_hotels and ref not in current_ids)
     state["hotel_candidates"] = hotels
     activities = state.setdefault("activities", [])
     existing = {x["id"]: x for x in activities}
@@ -253,8 +243,7 @@ def _sync_hotels(plan: dict) -> dict:
         hotel.update(name=activity["name"], location=activity.get("location") or activity["name"],
                      nights=nights, place=activity.get("place"), place_id=(activity.get("place") or {}).get("place_id"))
     state["hotel_candidates"] = list(hotels.values()) if nights else []
-    if state.get("selected_hotel") not in hotels or not nights:
-        state["selected_hotel"] = None
+    state["selected_hotel"] = [ref for ref in selected_hotel_ids(state) if nights and ref in hotels]
     return plan
 
 
@@ -335,11 +324,11 @@ def build_activities(
     pending_ids = {x.get("reference_id") for x in planning.get("unscheduled_items", []) if x.get("manual_pending")}
     activities += [item for item in planning.get("activities") or []
                    if (item.get("manual_added") or item.get("source") == "manual" or item["id"].startswith("manual-") or item["id"] in pending_ids or
-                       item.get("category") == "hotel" and not planning["lodging_areas"] and (not guide_text or item["id"] == planning.get("selected_hotel")))
+                       item.get("category") == "hotel" and not planning["lodging_areas"] and (not guide_text or item["id"] in selected_hotel_ids(planning)))
                    and item["id"] not in included and item["name"].casefold() not in names]
     active_ids = {x["id"] for x in activities}
     planning["hotel_candidates"] = [x for x in planning.get("hotel_candidates", []) if x["id"] in active_ids or
-        x["id"] == planning.get("selected_hotel") and not planning["lodging_areas"]]
+        x["id"] in selected_hotel_ids(planning) and not planning["lodging_areas"]]
     for constraint in planning["guide_constraints"]:
         constraint["activity_ids"] = [id_mapping.get(x, x) for x in constraint.get("activity_ids", [])]
     planning["activities"] = activities
@@ -395,8 +384,8 @@ def select_activities(plan: dict[str, Any], choices: dict[str, str], categories:
                 raise ValueError("Invalid place details")
             if "duration_minutes" in fields and item.get("choice") != "exclude" and item.get("category") != "hotel":
                 duration = fields["duration_minutes"]
-                if isinstance(duration, bool) or not isinstance(duration, int) or not 30 <= duration <= 600:
-                    raise ValueError("停留时长必须为30–600分钟整数")
+                if isinstance(duration, bool) or not isinstance(duration, int) or not 1 <= duration <= 1440:
+                    raise ValueError("停留时长必须为1–1440分钟整数")
                 item["duration_minutes"] = duration
             if "visit_tips" in fields:
                 tips = fields["visit_tips"]
@@ -406,11 +395,18 @@ def select_activities(plan: dict[str, Any], choices: dict[str, str], categories:
     _sync_hotels(updated)
     if selected_hotel is not _UNSET:
         hotels = updated["planning"]["hotel_candidates"]
-        if selected_hotel is not None and not any(x["id"] == selected_hotel for x in hotels):
-            raise ValueError("请选择酒店分组中的住宿地点")
-        if any(x["id"] == selected_hotel and x.get("choice") == "exclude" for x in activities):
-            raise ValueError("住宿酒店不能同时选择不去")
-        updated["planning"]["selected_hotel"] = selected_hotel
+        if selected_hotel is not None and not isinstance(selected_hotel, (str, list)):
+            raise ValueError("酒店选择必须为酒店 ID 列表")
+        ids = selected_hotel_ids({"selected_hotel": selected_hotel})
+        if isinstance(selected_hotel, list) and len(ids) != len(selected_hotel):
+            raise ValueError("酒店 ID 必须是非空字符串")
+        if len(set(ids)) != len(ids) or any(ref not in {item["id"] for item in hotels} for ref in ids):
+            raise ValueError("Invalid hotel candidate")
+        if len(ids) > 1 and updated["planning"].get("hotel_strategy") != "multi":
+            raise ValueError("单酒店模式最多选择一家酒店")
+        if any(x["id"] in ids and x.get("choice") == "exclude" for x in activities):
+            raise ValueError("Excluded hotel cannot be selected")
+        updated["planning"]["selected_hotel"] = ids
     if updated.get("itinerary") and (choices or categories or details or selected_hotel is not _UNSET):
         updated["planning"]["needs_replan"] = True
     return updated
@@ -423,8 +419,9 @@ def _selected(plan: dict[str, Any]) -> tuple[dict, dict, dict | None]:
     chosen = planning.get("selected_transport") or {}
     outbound = next((x for x in transports if x["id"] == chosen.get("outbound")), None)
     returning = next((x for x in transports if x["id"] == chosen.get("return")), None)
-    hotel = next((x for x in hotels if x["id"] == planning.get("selected_hotel")), None)
-    if outbound is None or returning is None or (plan["start_date"] != plan["end_date"] and hotel is None and not planning.get("guide_auto")):
+    hotel = next((x for x in hotels if x["id"] in selected_hotel_ids(planning)), None)
+    if outbound is None or returning is None or (plan["start_date"] != plan["end_date"] and hotel is None
+                                                  and not planning.get("guide_auto") and planning.get("generation_mode") != "xhs_auto"):
         raise ValueError("Select outbound, return and hotel candidates before planning")
     return outbound, returning, hotel
 
@@ -448,7 +445,7 @@ def _start_minutes(item: dict) -> int:
 
 
 def _validate_clock(value: str) -> None:
-    if not isinstance(value, str) or len(value) != 5:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]{2}:[0-9]{2}", value) is None:
         raise ValueError("时间必须为 HH:MM")
     try:
         datetime.strptime(value, "%H:%M")
@@ -489,8 +486,8 @@ def draft_itinerary(plan: dict[str, Any], proposal: dict | None = None) -> dict[
         first, last = day == 1, day == days
         arrivals = _minute(outbound["arrive_time"])
         departures = _minute(returning["depart_time"])
-        window_start = max(9 * 60, arrivals + 90) if first else 9 * 60 + 30
-        window_end = min(18 * 60, departures - 120) if last else 18 * 60
+        window_start = max(9 * 60, arrivals + {"train": 15, "flight": 30}.get(outbound["kind"], 90)) if first else 9 * 60 + 30
+        window_end = min(18 * 60, departures - (60 if returning["kind"] == "train" else 120)) if last else 18 * 60
         if first:
             itinerary.append(_item(day, "start", _minute(outbound["depart_time"]) - 90,
                                    "从家出发", home, "home_anchor", anchor_role="start"))
@@ -599,7 +596,7 @@ def edit_review_place(plan: dict, payload: dict) -> dict:
         raise ValueError("请选择有效的行程类型")
     if replacing and (category != "hotel" or anchor["category"] not in {"hotel", "hotel_anchor", "hotel_arrival"}):
         raise ValueError("请选择住宿卡片")
-    if not replacing and (anchor.get("anchor_role") == "end" or anchor["item_id"].endswith("-return")):
+    if not replacing and (anchor.get("anchor_role") in {"end", "checkout"} or anchor["item_id"].endswith("-return")):
         raise ValueError("请在当天结束卡片之前添加行程")
     activity_id = payload.get("activity_id")
     if not isinstance(activity_id, str) or not re.fullmatch(r"manual-[0-9a-f]{32}", activity_id):
@@ -610,8 +607,8 @@ def edit_review_place(plan: dict, payload: dict) -> dict:
     if not isinstance(tips, str) or len(tips) > 500:
         raise ValueError("注意事项最多 500 字")
     duration = payload.get("duration_minutes", {"food": 60, "hotel": 0}.get(category))
-    if type(duration) is not int or (category != "hotel" and not 30 <= duration <= 600):
-        raise ValueError("地点停留时间应为 30–600 分钟")
+    if type(duration) is not int or (category != "hotel" and not 1 <= duration <= 1440):
+        raise ValueError("地点停留时间应为 1–1440 分钟")
     if category == "hotel" and duration != 0:
         raise ValueError("住宿卡片不能设置停留时长")
     start_time = payload.get("time_of_day")
@@ -766,20 +763,22 @@ def _reflow_review(plan: dict[str, Any]) -> dict[str, Any]:
     routes, itinerary = [], []
     existing = {(x["origin_item_id"], x["destination_item_id"]): x for x in plan.get("routes", [])}
     explicit_departures = "day_departures" in plan["planning"]
+    auto = plan["planning"].get("generation_mode") == "xhs_auto"
     for day in range(1, days + 1):
         day_items = [x for x in plan["itinerary"] if x["day"] == day]
         attractions = [x for x in plan["itinerary"] if x["day"] == day and x["category"] in MOVABLE_CATEGORIES]
-        slot = max(9 * 60, _minute(outbound["arrive_time"]) + 90) if day == 1 else 9 * 60 + 30
-        for item in attractions:
-            _set_start(item, _minute(item["requested_time"]) if item.get("requested_time") else slot)
-            item["item_id"] = f"guided-{day}-{item['reference_id']}"
-            slot += item["duration_minutes"] + 30
-        if day < days:
+        slot = max(9 * 60, _minute(outbound["arrive_time"]) + {"train": 15, "flight": 30}.get(outbound["kind"], 90)) if day == 1 else 9 * 60 + 30
+        if not auto:
+            for item in attractions:
+                _set_start(item, _minute(item["requested_time"]) if item.get("requested_time") else slot)
+                item["item_id"] = f"guided-{day}-{item['reference_id']}"
+                slot += item["duration_minutes"] + 30
+        if day < days and not auto:
             end = next((x for x in plan["itinerary"] if x["day"] == day and x.get("anchor_role") == "end"), None)
             if end:
                 _set_start(end, max(slot, 20 * 60))
         anchors = [x for x in plan["itinerary"] if x["day"] == day and x["category"] not in MOVABLE_CATEGORIES]
-        ordered = day_items if explicit_departures else sorted(anchors + attractions, key=_start_minutes)
+        ordered = day_items if explicit_departures or auto else sorted(anchors + attractions, key=_start_minutes)
         itinerary.extend(ordered)
         for origin, destination in zip(ordered, ordered[1:]):
             old = existing.get((origin["item_id"], destination["item_id"]), {})
@@ -815,8 +814,13 @@ def update_day_departure(plan: dict, day: int, time: str) -> dict:
 
 def schedule_review(plan: dict) -> dict:
     """Derive the review timetable from ordered stops, departures and selected legs."""
+    from service.travel.opening_hours import visit_start
+    from service.travel.local_route import route_for_departure
+
     departures = plan["planning"]["day_departures"]
-    routes = {(r["origin_item_id"], r["destination_item_id"]): r for r in plan["routes"]}
+    auto = plan["planning"].get("generation_mode") == "xhs_auto"
+    start_date = date.fromisoformat(plan["start_date"]) if auto else None
+    routes = {(r["origin_item_id"], r["destination_item_id"]): index for index, r in enumerate(plan["routes"])}
     days = {}
     for item in plan["itinerary"]:
         days.setdefault(item["day"], []).append(item)
@@ -827,12 +831,24 @@ def schedule_review(plan: dict) -> dict:
                 departures[str(day)] = first.get("time_of_day") or "09:30"
             _set_start(first, _minute(first.get("requested_time") or departures[str(day)]))
         for previous, item in zip(items, items[1:]):
-            route = routes.get((previous["item_id"], item["item_id"]), {})
-            earliest = _start_minutes(previous) + previous.get("duration_minutes", 0) + route.get("duration_minutes", 30)
-            if item["category"] in MOVABLE_CATEGORIES:
-                _set_start(item, _minute(item["requested_time"]) if item.get("requested_time") else earliest)
-            elif item["category"] != "intercity_transport":
-                _set_start(item, _minute(item["requested_time"]) if item.get("requested_time") else earliest)
+            index = routes.get((previous["item_id"], item["item_id"]))
+            route = plan["routes"][index] if index is not None else {}
+            departure = _start_minutes(previous) + previous.get("duration_minutes", 0) + previous.get("exit_buffer", 0)
+            if auto and index is not None:
+                # 相邻路段的方案已查询过；改动时刻后按真实出发时间切换交通方式。
+                route = plan["routes"][index] = route_for_departure(route, departure)
+            earliest = departure + route.get("duration_minutes", 30)
+            if item["category"] == "intercity_transport":
+                continue
+            if item.get("requested_time"):
+                earliest = _minute(item["requested_time"])
+            elif auto and item["category"] in {"attraction", "food"}:
+                # 保存审核顺序时保留营业前的等候。无可行时刻时仍保留用户编辑，由审计报告冲突。
+                visit_date = start_date + timedelta(days=day - 1)
+                opening = visit_start(item.get("place"), visit_date, earliest, item["duration_minutes"])
+                if opening is not None:
+                    earliest = opening
+            _set_start(item, earliest)
     return plan
 
 
@@ -878,15 +894,24 @@ def move_activity(plan: dict[str, Any], item_id: str, target_day: int | None,
     moving["day"] = target_day
     moving["day_offset"] = 0
     moving["manual_pending"] = target_day is None
+    # 手动移入时重标来源。原系统原因不再适用于用户主动调整后的地点。
+    moving.pop("unscheduled_reason", None)
+    moving.pop("pending_reason", None)
+    if target_day is None:
+        moving["unscheduled_source"] = "manual"
+        moving["pending_source"] = "manual"
+    else:
+        moving.pop("unscheduled_source", None)
+        moving.pop("pending_source", None)
     moving.pop("requested_time", None)
     updated["planning"].pop("unplaced_activities", None)
-    if "day_departures" in updated["planning"]:
+    if "day_departures" in updated["planning"] or updated["planning"].get("generation_mode") == "xhs_auto":
         updated["itinerary"] = [x for x in updated["itinerary"] if x is not moving]
         if target_day is not None:
             position = next((i for i, x in enumerate(updated["itinerary"])
                              if x["day"] > target_day or x["day"] == target_day and
                              (x["item_id"] == before_item_id or not before_item_id and
-                              (x.get("anchor_role") == "end" or x["item_id"].endswith("-return")))),
+                              (x.get("anchor_role") in {"end", "checkout"} or x["item_id"].endswith("-return")))),
                             len(updated["itinerary"]))
             updated["itinerary"].insert(position, moving)
     else:
@@ -905,8 +930,8 @@ def _edit_activity_fields(plan: dict[str, Any], activity_id: str, details: dict[
     duration = details.get("duration_minutes")
     ticket = details.get("ticket_required")
     tips = details.get("visit_tips")
-    if isinstance(duration, bool) or not isinstance(duration, int) or not 30 <= duration <= 600:
-        raise ValueError("Visit duration must be 30-600 minutes")
+    if isinstance(duration, bool) or not isinstance(duration, int) or not 1 <= duration <= 1440:
+        raise ValueError("Visit duration must be 1-1440 minutes")
     if ticket is not None and not isinstance(ticket, bool):
         raise ValueError("ticket_required must be true, false or null")
     if not isinstance(tips, str) or len(tips) > 500:
@@ -996,6 +1021,9 @@ def update_transport_stops(plan: dict, item_id: str, departure: str, arrival: st
     if item is None:
         raise ValueError("Transport item not found")
     item.update(location=departure.strip(), arrival_location=arrival.strip(), station_confirmed=True)
+    # 用户换站后移除之前解析的坐标，后续接驳以本次输入重新定位。
+    item.pop("place", None)
+    item.pop("arrival_place", None)
     candidate = next(x for x in updated["planning"]["transport_candidates"] if x["id"] == item["reference_id"])
     candidate.update(departure_location=departure.strip(), arrival_location=arrival.strip())
     return _reflow_review(updated)
@@ -1039,7 +1067,7 @@ def schedule_itinerary(plan: dict) -> dict:
 
 
 def _review_hotel_nights(plan: dict) -> dict:
-    selected = plan.get("planning", {}).get("selected_hotel")
+    selected = next(iter(selected_hotel_ids(plan.get("planning") or {})), None)
     lodging_nights = {}
     has_overnight = False
     for stop in plan.get("itinerary", []):
@@ -1081,12 +1109,17 @@ def _billable_items(plan: dict[str, Any]) -> list[dict[str, Any]]:
             item["estimate"] = 0
     items += [
         {"reference_id": item["id"], "label": item["name"], "category": "ticket" if item.get("category", "attraction") == "attraction" else item["category"],
-         "source": "用户填写" if item.get("estimated_cost") else "高德地图" if (item.get("place") or {}).get("cost_per_person") and item.get("category") == "food" else "未知",
+         "source": "高德地图" if item.get("source") == "小红书" and item.get("estimated_cost") is not None else
+                   "用户填写" if item.get("estimated_cost") else
+                   "高德地图" if (item.get("place") or {}).get("cost_per_person") is not None and item.get("category") == "food" else "未知",
          "basis": f"{plan['travelers']} 人 × {visits.get(item['id'], 0)} 次" if item.get("category") == "food" else f"{visits.get(item['id'], 0)} 次",
          "estimate": visits.get(item["id"], 0) * _positive_money(item.get("estimated_cost") or
                                     ((item.get("place") or {}).get("cost_per_person") or 0) * plan["travelers"]
                                     if item.get("category") == "food" else item.get("estimated_cost") or 0, "estimated_cost"),
-         "cost_unknown": not item.get("estimated_cost") and not (item.get("category") == "food" and (item.get("place") or {}).get("cost_per_person"))}
+         "cost_unknown": not item.get("estimated_cost")
+                         and not (item.get("source") == "小红书" and item.get("estimated_cost") is not None)
+                         # 高德明确返回 0 时，这是已知预算，与缺少人均字段区分。
+                         and not (item.get("category") == "food" and (item.get("place") or {}).get("cost_per_person") is not None)}
         for item in planning.get("activities") or []
         if item["id"] in visits and item.get("choice") != "exclude" and item.get("category", "attraction") != "hotel"
         and (item.get("category", "attraction") == "attraction" and item.get("ticket_required") is not False
@@ -1142,10 +1175,8 @@ def budget_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "has_unknown_ticket_costs": any(x["category"] == "ticket" and x.get("cost_unknown") and not x["purchased"] for x in items),
         "has_unknown_hotel_costs": any(x["category"] == "hotel" and x.get("cost_unknown") and not x["purchased"] for x in items),
         "has_unknown_transport_costs": any(x["category"] in {"transport", "local_transit"} and x.get("cost_unknown") and not x["purchased"] for x in items),
-        "has_unknown_food_costs": any(x.get("category") == "food" and x.get("choice") != "exclude"
-                                      and any(stop.get("reference_id") == x["id"] for stop in plan.get("itinerary", []))
-                                      and not x.get("estimated_cost") and not (x.get("place") or {}).get("cost_per_person")
-                                      for x in planning.get("activities") or []),
+        # 汇总沿用明细的已知金额判断，避免 0 元正餐同时出现在“餐费未知”提示中。
+        "has_unknown_food_costs": any(x["category"] == "food" and x.get("cost_unknown") and not x["purchased"] for x in items),
     }
 
 

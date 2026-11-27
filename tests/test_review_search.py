@@ -630,7 +630,8 @@ class ReviewSearchTest(unittest.IsolatedAsyncioTestCase):
     async def test_local_http_stream_status_and_no_body_logging(self):
         workflow = self.workflow({"kind": "clarify", "refs": []}, {"kind": "clarify", "refs": []})
         endpoint = "/api/plans/tw/planning/assistant"
-        with patch("service.api.server.ReviewWorkflow", return_value=workflow), \
+        with patch("service.api.server.initialize_generation_storage"), \
+                patch("service.api.server.ReviewWorkflow", return_value=workflow), \
                 patch("service.api.request_logging.get_env_or_dotenv", return_value="1"), \
                 patch("service.api.request_logging.write_event") as logs:
             app = create_app(Path("mcp_server.py"), review_enabled=True)
@@ -684,7 +685,8 @@ class ReviewSearchTest(unittest.IsolatedAsyncioTestCase):
                  "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
                  "root_path": "", "query_string": b"stream=true", "server": ("127.0.0.1", 80),
                  "client": ("127.0.0.1", 5000), "headers": [(b"content-type", b"application/json")]}
-        with patch("service.api.server.ReviewWorkflow", return_value=workflow), \
+        with patch("service.api.server.initialize_generation_storage"), \
+                patch("service.api.server.ReviewWorkflow", return_value=workflow), \
                 patch.object(workflow, "message", side_effect=wait_for_model):
             app = create_app(Path("mcp_server.py"), review_enabled=True)
             task = asyncio.create_task(app(scope, receive, send))

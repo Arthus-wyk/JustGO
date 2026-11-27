@@ -15,6 +15,7 @@ from uuid import uuid4
 llm_interceptor: ContextVar[Any | None] = ContextVar("replay_llm_interceptor", default=None)
 amap_interceptor: ContextVar[Any | None] = ContextVar("replay_amap_interceptor", default=None)
 ocr_interceptor: ContextVar[Any | None] = ContextVar("replay_ocr_interceptor", default=None)
+xhs_interceptor: ContextVar[Any | None] = ContextVar("replay_xhs_interceptor", default=None)
 review_commit_interceptor: ContextVar[Any | None] = ContextVar("replay_review_commit_interceptor", default=None)
 review_rewrite_interceptor: ContextVar[Any | None] = ContextVar("replay_review_rewrite_interceptor", default=None)
 deterministic_ids: ContextVar[bool] = ContextVar("replay_deterministic_ids", default=False)
@@ -34,6 +35,7 @@ def activate_replay_hooks(
     llm: Any | None = None,
     amap: Any | None = None,
     ocr: Any | None = None,
+    xhs: Any | None = None,
     review_commit: Any | None = None,
     review_rewrite: Any | None = None,
     deterministic: bool | None = None,
@@ -47,6 +49,8 @@ def activate_replay_hooks(
         tokens.append((amap_interceptor, amap_interceptor.set(amap)))
     if ocr is not None:
         tokens.append((ocr_interceptor, ocr_interceptor.set(ocr)))
+    if xhs is not None:
+        tokens.append((xhs_interceptor, xhs_interceptor.set(xhs)))
     if review_commit is not None:
         tokens.append((review_commit_interceptor, review_commit_interceptor.set(review_commit)))
     if review_rewrite is not None:

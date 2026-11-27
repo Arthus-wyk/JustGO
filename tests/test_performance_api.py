@@ -30,7 +30,8 @@ class PerformanceApiTests(unittest.TestCase):
     def test_detail_omits_route_payloads_and_review_accepts_version(self):
         plan = {"budget": 100, "routes": [{"legs": [{"polyline": "1,2;3,4"}],
                 "route_options": {"WALK": {"duration": "60s", "raw_routes": ["large"], "legs": []}}}]}
-        with patch.object(server, "get_plan", return_value=(plan, None)), \
+        with patch.object(server, "initialize_generation_storage"), \
+             patch.object(server, "get_plan", return_value=(plan, None)), \
              patch.object(server, "run_planning_action", return_value={"plan": plan, "trace": []}), \
              patch.object(planning_jobs, "save_review_changes") as save, \
              TestClient(server.create_app(Path("mcp_server.py"), "test"), base_url="http://127.0.0.1",
@@ -48,7 +49,8 @@ class PerformanceApiTests(unittest.TestCase):
         run_id = "a" * 32
         event = {"type": "model_response", "timestamp": "2026-11-13T00:00:00Z",
                  "content": "needle"}
-        with patch.object(server, "read_run", return_value={"run": {}, "events": [event], "truncated": False}), \
+        with patch.object(server, "initialize_generation_storage"), \
+             patch.object(server, "read_run", return_value={"run": {}, "events": [event], "truncated": False}), \
              TestClient(server.create_app(Path("mcp_server.py"), "test"), base_url="http://127.0.0.1",
                         client=("127.0.0.1", 50000)) as client:
             url = f"/api/logs/runs/{run_id}"

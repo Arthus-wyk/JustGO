@@ -8,7 +8,7 @@ from service.integrations.travel_amap import amap_available, retry_amap_call
 from service.mcp.server import amap_search_hotels, amap_search_places
 from service.travel.guide import GuideNeedsInput, recognize_guide
 from service.travel.place_matching import search_and_match
-from service.travel.planning import build_activities, build_candidates, build_hotel_activities
+from service.travel.planning import build_activities, build_candidates, build_hotel_activities, selected_hotel_ids
 from service.travel.map_planning import locate_activities, has_coordinates
 from agent.planning.schemas.state import PlanningState
 
@@ -90,6 +90,10 @@ def generate_guide(state: PlanningState) -> dict:
     if not plan["planning"].get("guide_places"):
         raise GuideNeedsInput("攻略中没有可识别的地点")
     plan["planning"]["guide_auto"] = True
+    # 手动导入覆盖旧自动攻略时，审核应恢复手动攻略的餐窗与约束。
+    plan["planning"]["generation_mode"] = "manual"
+    for key in ("generation_warnings", "unresolved_spots"):
+        plan["planning"].pop(key, None)
     plan["planning"]["draft_text"] = text
     return {"plan": plan, "trace": state["trace"] + ["guide_agent", "activity_agent"]}
 
@@ -105,11 +109,11 @@ def default_choices(state: PlanningState) -> dict:
     planning = plan["planning"]
     excluded = {x["id"] for x in planning.get("activities", []) if x.get("choice") == "exclude"}
     hotels = [x for x in planning.get("hotel_candidates", []) if has_coordinates(x.get("place")) and x["id"] not in excluded]
-    chosen = next((x for x in hotels if x["id"] == planning.get("selected_hotel")), None)
+    chosen = next((x for x in hotels if x["id"] in selected_hotel_ids(planning)), None)
     if not chosen and hotels:
         guide_ids = {x["id"] for x in planning.get("activities", []) if x.get("source") == "guide_text"}
         guide_ids.update(x["id"] for x in planning.get("activities", []) if x.get("source") == "lodging_search")
         chosen = sorted(hotels, key=lambda x: (x["id"] not in guide_ids, x.get("estimated_total") or 0))[0]
         planning["lodging_assumption"] = "按攻略住宿和已定位候选自动建议住宿，可修改"
-    planning["selected_hotel"] = chosen["id"] if chosen else None
+    planning["selected_hotel"] = [chosen["id"]] if chosen else []
     return {"plan": plan, "trace": state["trace"] + ["default_choices"]}

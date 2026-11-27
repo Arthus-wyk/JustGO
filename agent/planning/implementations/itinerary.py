@@ -75,7 +75,9 @@ def _input_snapshot(plan: dict, feedback: list | None) -> tuple[dict, list[dict]
         if direction not in {"outbound", "return"} or candidate is None:
             raise ValueError(f"行程模型输入 {direction} 交通候选无效")
         transports[direction] = deepcopy(candidate)
-    hotel_id = planning.get("selected_hotel")
+    from service.travel.planning import selected_hotel_ids
+
+    hotel_id = next(iter(selected_hotel_ids(planning)), None)
     hotel = next((x for x in planning.get("hotel_candidates", []) if x.get("id") == hotel_id),
                  None) if hotel_id else None
     if hotel_id and hotel is None:

@@ -15,6 +15,19 @@ import {
 import ModelPicker from "./ModelPicker";
 import { watchGenerationSocket } from "./generationSocket";
 
+// 用持久化任务模式选择步骤，刷新或重连后仍显示同一张图。
+const autoStages = {
+  xhs_coordinator: "检查往返交通和旅行需求",
+  xhs_harvest: "采集综合攻略",
+  xhs_locate_places: "定位候选",
+  xhs_cluster_and_order: "分配每日景点",
+  xhs_select_hotels: "安排住宿",
+  xhs_pre_meal_route_audit: "核对无餐路线",
+  xhs_select_dining_anchors: "确定用餐锚点",
+  xhs_mount_dining: "安排餐厅",
+  xhs_final_audit: "复核日程和预算",
+};
+
 const steps = [
   "检查旅行需求",
   "识别攻略地点",
@@ -90,6 +103,9 @@ export default function GuideGeneration({
   api,
   planId,
   destination = "",
+  tripDays,
+  initialPace,
+  hasItinerary,
   initialJobId,
   text,
   onText,
@@ -101,6 +117,9 @@ export default function GuideGeneration({
 }) {
   const [connection, setConnection] = useState("connecting");
   const [elapsed, setElapsed] = useState(0);
+  const [mode, setMode] = useState("manual");
+  const [pace, setPace] = useState(initialPace || "moderate");
+  const [hotelStrategy, setHotelStrategy] = useState("single");
   const [model, setModel] = useState("");
   const [modelError, setModelError] = useState("");
   const [file, setFile] = useState(null);
@@ -134,6 +153,9 @@ export default function GuideGeneration({
         if (submittingRef.current || (!next && watchedJobId.current)) return;
         if (isRunning(next)) watchedJobId.current = next.job_id;
         setJob(next);
+        if (next?.mode === "xhs_auto" && (isRunning(next) || next.status === "failed")) {
+          setMode("xhs_auto");
+        }
         if (next?.status === "needs_input" && watchedJobId.current === next.job_id) {
           watchedJobId.current = null;
           callbacks.current.onNeedsInput?.();
@@ -174,8 +196,10 @@ export default function GuideGeneration({
     setError("");
     try {
       await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
-      const payload = { text, model };
-      if (file) {
+      const payload = mode === "xhs_auto"
+        ? { mode, model, pace, hotel_strategy: hotelStrategy }
+        : { text, model };
+      if (mode === "manual" && file) {
         const data = await new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(reader.result);
@@ -190,7 +214,7 @@ export default function GuideGeneration({
       });
       watchedJobId.current = job_id;
       const createdAt = new Date(localStartMs.current).toISOString();
-      setJob({ job_id, status: "queued", stage: "queued", created_at: createdAt });
+      setJob({ job_id, mode, status: "queued", stage: "queued", created_at: createdAt });
       setRetry((x) => x + 1);
     } catch (cause) {
       submissionError.current = cause.message;
@@ -204,8 +228,11 @@ export default function GuideGeneration({
 
   const failed = job?.status === "failed";
   const needsInput = job?.status === "needs_input";
-  const current = submitting ? -1 : steps.indexOf(stages[job?.stage]);
-  const canGenerate = Boolean(model) && !active && !disabled && (file || text.trim()) && text.length <= 20000;
+  const retryOriginal = failed && mode === (job?.mode || "manual");
+  const stageLabels = job?.mode === "xhs_auto" ? { ...stages, ...autoStages } : stages;
+  const progressSteps = job?.mode === "xhs_auto" ? Object.values(autoStages) : steps;
+  const current = submitting ? -1 : progressSteps.indexOf(stageLabels[job?.stage]);
+  const canGenerate = Boolean(model) && !active && !disabled && (mode === "xhs_auto" || ((file || text.trim()) && text.length <= 20000));
   const samples = sampleGuidesFor(destination);
 
   return (
@@ -218,6 +245,30 @@ export default function GuideGeneration({
         <p className="guide-studio-sub">粘贴游记片段或直接上传截图，自动核对地图地点与路线耗时</p>
       </header>
       <div className={`guide-composer ${active ? "is-working" : ""}`}>
+        <div role="group" aria-label="攻略生成方式">
+          {[["xhs_auto", "小红书自动生成"], ["manual", "手动导入攻略"]].map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={mode === value}
+              disabled={active} onClick={() => setMode(value)}>{label}</button>
+          ))}
+        </div>
+        {hasItinerary && <p className="guided-note">重新生成成功后将覆盖现有行程编辑并重置预算明细。</p>}
+        {mode === "xhs_auto" && (
+          <fieldset disabled={active || disabled}>
+            <legend>旅行需求</legend>
+            <p>{destination} · {tripDays} 天</p>
+            <label>步调
+              <select value={pace} onChange={(event) => setPace(event.target.value)}>
+                <option value="relaxed">轻松</option><option value="moderate">标准</option><option value="active">紧凑</option>
+              </select>
+            </label>
+            <label>住宿
+              <select value={hotelStrategy} onChange={(event) => setHotelStrategy(event.target.value)}>
+                <option value="single">单酒店</option><option value="multi">多酒店</option>
+              </select>
+            </label>
+          </fieldset>
+        )}
+        <div hidden={mode !== "manual"}>
         <label className="guide-input-label" htmlFor="guide-input">
           攻略文字
         </label>
@@ -267,6 +318,7 @@ export default function GuideGeneration({
             </button>
           </div>
         )}
+        </div>
         <div className="guide-composer-toolbar">
           <input
             ref={fileInput}
@@ -289,6 +341,7 @@ export default function GuideGeneration({
             className="secondary-button"
             type="button"
             disabled={active || disabled}
+            hidden={mode !== "manual"}
             onClick={() => fileInput.current.click()}
           >
             <Paperclip size={16} aria-hidden="true" />
@@ -331,12 +384,13 @@ export default function GuideGeneration({
           查看本次生成日志
         </Link>
       )}
-      {text.length > 20000 && (
+      {mode === "manual" && text.length > 20000 && (
         <p role="alert" className="guided-note">
           攻略文字超过 20,000 字，请精简后再生成。
         </p>
       )}
       {disabled && !active && <p className="guided-note">请先等待当前修改完成后再生成。</p>}
+      {job?.warning && <p role="status" className="guided-note">{job.warning}</p>}
       {(active || error) && (
         <div className={`guide-response ${error && !active ? "has-error" : ""}`}>
           <span className="guide-response-avatar">
@@ -347,7 +401,7 @@ export default function GuideGeneration({
               <>
                 <div className="guide-status" role="status" aria-live="polite">
                   <strong className="guide-thinking">
-                    {submitting ? "正在提交攻略" : stages[job?.stage] || "正在处理攻略"}
+                    {submitting ? "正在提交攻略" : stageLabels[job?.stage] || "正在处理攻略"}
                   </strong>
                   <span className="guide-pulse" aria-hidden="true" />
                 </div>
@@ -359,10 +413,10 @@ export default function GuideGeneration({
                     查看执行过程
                     <span className="guide-process-badge">
                       {current >= 0
-                        ? `第 ${current + 1}/${steps.length} 步 · ${steps[current]}`
+                        ? `第 ${current + 1}/${progressSteps.length} 步 · ${progressSteps[current]}`
                         : submitting
                           ? "正在提交"
-                          : stages[job?.stage] || "准备中"}
+                          : stageLabels[job?.stage] || "准备中"}
                     </span>
                     <ChevronDown size={14} />
                   </summary>
@@ -376,7 +430,7 @@ export default function GuideGeneration({
                     </p>
                   )}
                   <ol>
-                    {steps.map((label, index) => (
+                    {progressSteps.map((label, index) => (
                       <li
                         key={label}
                         className={index < current ? "done" : index === current ? "current" : ""}
@@ -398,7 +452,9 @@ export default function GuideGeneration({
                 <p>
                   {needsInput
                     ? "可补充城市、区县或地点全名后重新生成。"
-                    : "你的攻略还在，原行程不会因本次失败被覆盖。可以重新尝试生成。"}
+                    : mode === "xhs_auto"
+                      ? "本次失败保留了原行程。重试会沿用上次设置，调整设置后请点击生成行程。"
+                      : "你的攻略还在，原行程不会因本次失败被覆盖。可以重新尝试生成。"}
                 </p>
                 <details className="guide-error-detail">
                   <summary>查看错误详情</summary>
@@ -406,9 +462,9 @@ export default function GuideGeneration({
                   {job?.job_id && <small>任务编号：{job.job_id}</small>}
                 </details>
                 <div className="guide-recovery">
-                  <button type="button" disabled={!canGenerate} onClick={() => generate(failed)}>
+                  <button type="button" disabled={!canGenerate} onClick={() => generate(retryOriginal)}>
                     <RotateCcw size={14} />
-                    {failed ? "重试生成" : "重新生成"}
+                    {retryOriginal ? "重试生成" : "重新生成"}
                   </button>
                 </div>
               </div>

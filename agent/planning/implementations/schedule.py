@@ -1,6 +1,6 @@
 """Schedule and audit itinerary results."""
 from __future__ import annotations
-from service.travel.itinerary_audit import audit_plan
+from service.travel.itinerary_audit import audit_plan, is_xhs_auto
 from service.travel.reorder import optimize_itinerary
 from service.travel.planning import schedule_itinerary, schedule_review
 from service.travel.map_planning import has_coordinates
@@ -40,9 +40,13 @@ def audit_agent(state: PlanningState) -> dict:
             and (state["action"] != "optimize_routes" or state.get("optimization_applied"))):
         plan["planning"]["generation"]["constraint_results"] = audit.get("guide_constraints", [])
     if state["action"] == "confirm":
-        meal_issue = next((item for item in audit["issues"] if item["type"] in {"meal_window", "meal_spacing"}), None)
-        if meal_issue:
-            raise ValueError(meal_issue["message"])
+        blocking = {"meal_window", "meal_spacing"}
+        if is_xhs_auto(plan):
+            blocking.update({"opening_hours", "time_conflict", "schedule_overflow", "transport_buffer"})
+        conflict = next((item for item in audit["issues"]
+                         if item["severity"] == "high" and item["type"] in blocking), None)
+        if conflict:
+            raise ValueError(conflict["message"])
         plan = {**plan, "planning": {**plan["planning"], "stage": "confirmed"}}
     ordering_feedback = [x for x in audit["issues"] if x["type"] in {
         "time_conflict", "transport_buffer", "schedule_overflow", "guide_constraint", "pace_risk"}]

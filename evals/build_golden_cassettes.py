@@ -204,7 +204,7 @@ def _record_planning_case(
         if fail_first_amap and state["amap_calls"] == 1:
             from service.integrations.travel_amap import AmapRequestError
             raise AmapRequestError("10014", "CUQPS_HAS_EXCEEDED_THE_LIMIT")
-        if path == "/v3/place/text":
+        if path == "/v5/place/text":
             kw = str(params.get("keywords", ""))
             if "酒店" in kw or "国宾馆" in kw:
                 return {"status": "1", "pois": [pois["西湖国宾馆"]]}

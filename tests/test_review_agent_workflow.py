@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from agent.chat.review.edit_tools import PreviewRequest, _prepare
+from agent.chat.review.edit_tools import ApplyEditRequest, _prepare_review_changes
 from agent.chat.review.evidence import EvidenceLedger, ReviewScope
 from service.travel.planning import create_draft
 from service.travel.review import preview_review_action, save_review_action
@@ -18,11 +18,13 @@ class ReviewAcceptanceTest(unittest.TestCase):
         plan = public_review_plan("preview")
         plan["itinerary"][-1]["time_of_day"] = "15:00"
         version = fingerprint(plan)
-        ledger = EvidenceLedger(ReviewScope("local", "preview", "conv", "run", version))
+        scope = ReviewScope("local", "preview", "conv", "run", version)
+        unverified_ledger = EvidenceLedger(scope)
+        ledger = EvidenceLedger(scope)
         ref = "pl_" + "a" * 32
         ledger.candidate_groups[ref] = {"category": "food", "anchor_item_id": "guided-1-wulin-square"}
         ledger.map_sources[ref] = "restaurant-id"
-        request = PreviewRequest.model_validate({"plan_version": version, "keep_times": ["home-end"], "operations": [
+        request = ApplyEditRequest.model_validate({"plan_version": version, "keep_times": ["home-end"], "operations": [
             {"action": "remove_activity", "item_id": "guided-1-hangzhou-tower"},
             {"action": "review_place", "item_id": "guided-1-wulin-square", "place_id": ref,
              "category": "food", "duration_minutes": 60, "time_of_day": "11:30", "new_item_ref": "new_lunch"},
@@ -34,21 +36,20 @@ class ReviewAcceptanceTest(unittest.TestCase):
                  "latitude": 30.27, "longitude": 120.16}
         with patch("service.travel.map_planning.lookup_review_place", return_value=place) as lookup, \
                 patch("service.config.AMAP_API_KEY", ""):
-            with self.assertRaisesRegex(ValueError, "先让用户"):
-                _prepare(plan, ledger, frozenset(), request)
+            with self.assertRaisesRegex(ValueError, "未经地图检索核验"):
+                _prepare_review_changes(plan, unverified_ledger, request)
             lookup.assert_not_called()
-            draft = _prepare(plan, ledger, frozenset({ref}), request)
+            prepared = _prepare_review_changes(plan, ledger, request)
         lookup.assert_called_once_with("restaurant-id")
-        self.assertEqual(draft.updated["budget"], 6200)
-        self.assertNotIn("hangzhou-tower", {stop.get("reference_id") for stop in draft.updated["itinerary"]})
-        stop = next(stop for stop in draft.updated["itinerary"] if stop["category"] == "food")
+        self.assertEqual(prepared.updated["budget"], 6200)
+        self.assertNotIn("hangzhou-tower", {stop.get("reference_id") for stop in prepared.updated["itinerary"]})
+        stop = next(stop for stop in prepared.updated["itinerary"] if stop["category"] == "food")
         self.assertEqual((stop["time_of_day"], stop["duration_minutes"], stop["place"]["place_id"]),
                          ("11:30", 60, "restaurant-id"))
         self.assertEqual(stop["estimated_cost"], 80)
         self.assertEqual(stop["visit_tips"], "提前预约")
-        self.assertIn(80, [change.get("after") for change in draft.block["changes"]])
-        self.assertIn("提前预约", [change.get("after") for change in draft.block["changes"]])
-        self.assertEqual(draft.updated["itinerary"][-1]["time_of_day"], "15:00")
+        self.assertEqual(len(prepared.operations), 5)
+        self.assertEqual(prepared.updated["itinerary"][-1]["time_of_day"], "15:00")
         self.assertEqual(fingerprint(plan), version)
 
     def test_linked_activity_reschedules_only_legacy_tail_and_keeps_return(self):

@@ -529,6 +529,8 @@ export default function ReviewPage({ api, refreshPlans }) {
   }
 
   const state = plan.planning || {};
+  const hotelIds = Array.isArray(state.selected_hotel) ? state.selected_hotel : [state.selected_hotel];
+  const selectedHotels = hotelIds.map((id) => (state.hotel_candidates || []).find((hotel) => hotel.id === id)?.name).filter(Boolean);
   const editable = state.stage === "review";
   const days =
     Math.round((new Date(`${plan.end_date}T00:00:00Z`) - new Date(`${plan.start_date}T00:00:00Z`)) / 86400000) + 1;
@@ -542,7 +544,8 @@ export default function ReviewPage({ api, refreshPlans }) {
   const departureForm = `day-departure-${day}`;
   const previousEnd = plan.itinerary?.findLast((item) => item.day === day - 1);
   const mismatched = overnightMismatch(previousEnd, items[0]);
-  const pending = (state.unscheduled_items || []).filter((item) => item.manual_pending);
+  const pending = (state.unscheduled_items || []).filter((item) =>
+    item.pending_source || item.manual_pending || item.unscheduled_source === "system");
   const legacy = state.generation?.contract_version !== 3;
   const costs = audit?.budget;
   const guideText = state.guide_days?.find((section) => section.day === day)?.text;
@@ -699,8 +702,10 @@ export default function ReviewPage({ api, refreshPlans }) {
                 </strong>
                 <small>{item.location}</small>
               </div>
+              {isPending && <small>{item.pending_source === "manual" || item.manual_pending
+                ? "手动暂存" : item.pending_reason || item.unscheduled_reason || "系统备选"}</small>}
               <time>{isPending ? "备选池" : `${item.day_offset ? `次日+${item.day_offset} ` : ""}${item.time_of_day}`}</time>
-              {editable && !isPending && item.anchor_role !== "end" && !item.item_id.endsWith("-return") && (
+              {editable && !isPending && !["end", "checkout"].includes(item.anchor_role) && !item.item_id.endsWith("-return") && (
                 <button
                   type="button"
                   className="review-add-stop"
@@ -768,7 +773,7 @@ export default function ReviewPage({ api, refreshPlans }) {
                       : "门票待定"
                   : null,
                 item.category === "food"
-                  ? item.place?.cost_per_person
+                  ? item.place?.cost_per_person != null
                     ? `地图人均 ¥${item.place.cost_per_person}`
                     : "人均待定"
                   : null,
@@ -929,6 +934,10 @@ export default function ReviewPage({ api, refreshPlans }) {
       }}
     >
       <fieldset disabled={busy} className="review-fieldset">
+      {selectedHotels.length > 0 && <p className="guided-note">住宿 · {selectedHotels.join("、")}</p>}
+      {(state.generation_warnings || []).map((warning) => (
+        <p key={warning} className="guided-note" role="status">{warning}</p>
+      ))}
       <div className="review-workspace">
         {pendingDeleteItem && (
           <ConfirmDialog

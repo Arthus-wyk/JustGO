@@ -160,7 +160,8 @@ class GenerationRuntimeLogTests(unittest.TestCase):
         from service.api.server import create_app
         self.lifecycle()
         self.write_records("errors.log", [self.record(1, job_id=self.other_job, message="other")])
-        with patch("service.api.server.Path.cwd", return_value=self.project), TestClient(
+        with patch("service.api.server.initialize_generation_storage"), \
+             patch("service.api.server.Path.cwd", return_value=self.project), TestClient(
             create_app(Path("mcp_server.py"), "test"), base_url="http://127.0.0.1", client=("127.0.0.1", 50000)
         ) as client:
             response = client.get(f"/api/logs/runs?job_id={self.job}")

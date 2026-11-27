@@ -462,7 +462,7 @@ def update_travel_profile(
         planning["transport_candidates"] = []
         planning["hotel_candidates"] = []
         planning["selected_transport"] = {}
-        planning["selected_hotel"] = None
+        planning["selected_hotel"] = []
         planning["needs_replan"] = True
 
     plan["updated_at"] = now()

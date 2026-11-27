@@ -146,6 +146,15 @@ class XhsNativeClient:
             raise XHSFetchError(f"访问小红书网络失败 ({api}): {exc}") from exc
 
         if response.status_code >= 400:
+            # 同一种 Cookie 风控也可能随非 2xx 返回。先识别明确的业务错误，补图队列才会暂停。
+            try:
+                error_body = response.json()
+            except ValueError:
+                error_body = None
+            if isinstance(error_body, dict):
+                code, message = error_body.get("code"), str(error_body.get("msg", ""))
+                if _is_cookie_error(code if isinstance(code, (str, int)) else None, message):
+                    raise XHSCookieExpiredError(f"小红书 Cookie 失效或触发风控（HTTP {response.status_code}）")
             raise XHSFetchError(f"小红书接口返回 HTTP {response.status_code} ({api})")
 
         try:

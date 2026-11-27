@@ -17,6 +17,7 @@ class GuidedApiTests(unittest.TestCase):
     def setUp(self):
         self.plans = {}
         self.patches = [
+            patch.object(server, "initialize_generation_storage"),
             patch.object(server, "save_plan", side_effect=self.save_plan),
             patch.object(server, "get_plan", side_effect=lambda plan_id: (self.plans.get(plan_id), None if plan_id in self.plans else {"message": "Travel plan not found."})),
             patch("service.travel.review.get_plan", side_effect=lambda plan_id: server.get_plan(plan_id)),

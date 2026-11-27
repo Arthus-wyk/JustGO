@@ -77,6 +77,7 @@ class CassetteRecorder:
         self.llm: list[dict[str, Any]] = []
         self.amap: list[dict[str, Any]] = []
         self.ocr: list[dict[str, Any]] = []
+        self.xhs: list[dict[str, Any]] = []
         self.checkpoints: dict[str, Any] = {}
         self.review_rewrites: list[dict[str, Any]] = []
         self.review_commits: list[dict[str, Any]] = []
@@ -253,6 +254,35 @@ class CassetteRecorder:
             )
         return rewritten
 
+    def handle_xhs(self, method, parameters, live_call):
+        """记录去除鉴权信息的小红书交互，图片数据使用可重放的 JSON 表示。"""
+        # 录制接口结果和错误类别，不保存 Cookie、签名或详情请求的令牌。
+        def strip_tokens(value):
+            if isinstance(value, dict):
+                return {key: strip_tokens(item) for key, item in value.items()
+                        if key.lower() not in {"xsec_token", "cookie", "authorization", "x-s", "x-t"}}
+            if isinstance(value, list):
+                return [strip_tokens(item) for item in value]
+            return value
+
+        entry = {"method": method, "parameters": parameters}
+        try:
+            response = live_call()
+            # 搜图直链可能在路径中携带时效签名，回放只需保留图片下载结果和公开笔记身份。
+            entry["response"] = (
+                {key: value for key, value in response.items() if key != "url"}
+                if method == "image_search" and isinstance(response, dict) else strip_tokens(response)
+            )
+            return response
+        except Exception as exc:
+            entry["error_type"] = type(exc).__name__
+            if method == "image_download":
+                entry["status_code"] = getattr(exc, "status_code", None)
+            raise
+        finally:
+            with self._lock:
+                self.xhs.append(entry)
+
     def record_checkpoint(self, name: str, state: dict[str, Any]) -> None:
         with self._lock:
             self.checkpoints[name] = to_jsonable(deepcopy(state))
@@ -296,6 +326,7 @@ class CassetteRecorder:
                     "llm": deepcopy(self.llm),
                     "amap": deepcopy(self.amap),
                     "ocr": deepcopy(self.ocr),
+                    **({"xhs": deepcopy(self.xhs)} if self.xhs else {}),
                 },
                 "checkpoints": checkpoints,
                 "baseline_outcome": deepcopy(baseline_outcome),

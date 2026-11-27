@@ -65,7 +65,7 @@ export default function ReviewPlaceDialog({ item, replace, planId, api, onClose,
         {!replace && <label>行程类型<select value={category} required onChange={event => setCategory(event.target.value)}>
           <option value="">请选择</option><option value="hotel">住宿</option><option value="attraction">景点</option><option value="food">餐厅</option>
         </select></label>}
-        {category === 'attraction' && <label>停留时间（分钟）<input name="duration" type="number" min="30" max="600" step="1" defaultValue="90" required /></label>}
+        {category === 'attraction' && <label>停留时间（分钟）<input name="duration" type="number" min="1" max="1440" step="1" defaultValue="90" required /></label>}
         {category && <label>注意事项<textarea rows={3} maxLength={500} value={tips} onChange={event => setTips(event.target.value)} /></label>}
       </>}
       <div className="guided-actions"><button type="button" onClick={onClose}>取消</button>

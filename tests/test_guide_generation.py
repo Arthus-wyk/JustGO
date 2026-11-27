@@ -86,7 +86,8 @@ class GenerationTests(TestCase):
 
         plan = {"plan_id": "plan"}
         payload = {"text": "西湖"}
-        with patch.object(planning_jobs, "create_job", return_value=("job", plan)) as create, \
+        with patch.object(server, "initialize_generation_storage"), \
+             patch.object(planning_jobs, "create_job", return_value=("job", plan)) as create, \
              TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
             response = client.post("/api/plans/plan/generation?retry=true", json=payload)
         self.assertEqual(response.status_code, 200)
@@ -327,7 +328,8 @@ class GenerationTests(TestCase):
 
     def test_websocket_sends_persisted_job_snapshot(self):
         with patch.object(server.planning_jobs, "read_job", return_value={"job_id": "j", "status": "running", "stage": "itinerary_agent"}):
-            with TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
+            with patch.object(server, "initialize_generation_storage"), \
+                 TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
                 with client.websocket_connect("/api/plans/p/generation/ws") as socket:
                     packet = socket.receive_json()
                     self.assertEqual(packet["type"], "generation_status")
@@ -336,7 +338,8 @@ class GenerationTests(TestCase):
 
     def test_generation_api_deduplicated_job_is_not_executed_again(self):
         with patch.object(server.planning_jobs, "create_job", return_value=("job", None)), patch.object(server.planning_jobs, "read_job", return_value={"job_id": "job", "status": "running"}):
-            with TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
+            with patch.object(server, "initialize_generation_storage"), \
+                 TestClient(server.create_app(Path("mcp_server.py"), "test")) as client:
                 self.assertEqual(client.post("/api/plans/p/generation", json={"text": "西湖"}).json()["job_id"], "job")
                 self.assertEqual(client.get("/api/plans/p/generation").json()["job"]["status"], "running")
 
@@ -456,7 +459,8 @@ class ReviewBatchTests(TestCase):
 class ReviewSaveTests(TestCase):
     def test_stale_browser_draft_is_rejected_before_execution(self):
         with patch.object(server, 'get_plan', return_value=({'budget': 2000}, None)), patch.object(server, 'run_planning_action') as run:
-            with TestClient(server.create_app(Path('mcp_server.py'), 'test')) as client:
+            with patch.object(server, "initialize_generation_storage"), \
+                 TestClient(server.create_app(Path('mcp_server.py'), 'test')) as client:
                 response = client.post('/api/plans/p/planning/review_changes', json={'base_plan': {'budget': 1000}, 'operations': []})
         self.assertEqual(response.status_code, 409)
         run.assert_not_called()
@@ -465,7 +469,8 @@ class ReviewSaveTests(TestCase):
         original = {'budget': 1000.0}
         persisted = {'budget': 1200.0, 'updated_at': 'new'}
         with patch.object(server, 'get_plan', side_effect=[(original, None), (persisted, None)]), patch.object(server, 'run_planning_action', return_value={'plan': {'budget': 1200}, 'trace': [], 'audit': {'issues': []}}), patch.object(planning_jobs, 'save_review_changes') as commit, patch.object(server, 'save_plan') as legacy:
-            with TestClient(server.create_app(Path('mcp_server.py'), 'test')) as client:
+            with patch.object(server, "initialize_generation_storage"), \
+                 TestClient(server.create_app(Path('mcp_server.py'), 'test')) as client:
                 response = client.post('/api/plans/p/planning/review_changes', json={'base_plan': {'budget': 1000}, 'operations': []})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['plan'], persisted)

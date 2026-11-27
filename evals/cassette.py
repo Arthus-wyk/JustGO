@@ -189,7 +189,7 @@ def validate_cassette(cassette: Any) -> dict[str, Any]:
     interactions = cassette["interactions"]
     if not isinstance(interactions, dict):
         raise ValueError("Cassette interactions must be an object")
-    for bucket in ("llm", "amap", "ocr"):
+    for bucket in ("llm", "amap", "ocr", "xhs"):
         entries = interactions.get(bucket, [])
         if not isinstance(entries, list):
             raise ValueError(f"Cassette interactions.{bucket} must be a list")

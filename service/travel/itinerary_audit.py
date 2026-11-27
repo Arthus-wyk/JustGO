@@ -6,10 +6,16 @@ from datetime import date
 from typing import Any
 
 from service.validation import time_minutes
+from service.travel.opening_hours import visit_start
 
 
 MEAL_WINDOWS = ((600, 780), (960, 1140))
+AUTO_MEAL_WINDOWS = ((660, 810), (1020, 1170))
 MEAL_GAP = 240
+
+
+def is_xhs_auto(plan):
+    return (plan.get("planning") or {}).get("generation_mode") == "xhs_auto"
 
 
 def meal_types(plan):
@@ -39,21 +45,32 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
     guide_results = []
 
     types = meal_types(plan)
+    auto = is_xhs_auto(plan)
+    windows = AUTO_MEAL_WINDOWS if auto else MEAL_WINDOWS
+    meal_counts = {}
+    for item in itinerary:
+        if is_main_meal(item, types):
+            day = item.get("day")
+            meal_counts[day] = meal_counts.get(day, 0) + 1
     meals = []
     for item in itinerary:
         start = _scheduled_minutes(item)
         if not is_main_meal(item, types) or start is None:
             continue
-        end = start + number(item.get("duration_minutes"))
-        if not any(begin <= start and end <= close for begin, close in MEAL_WINDOWS):
-            issues.append(issue("meal_window", "high", f"{item.get('title', '正餐')}须完整安排在 10:00–13:00 或 16:00–19:00。", item.get("item_id")))
         day = item.get("day")
+        end = start if auto else start + number(item.get("duration_minutes"))
+        if not any(begin <= start and end <= close for begin, close in windows):
+            severity = "medium" if auto and meal_counts[day] > 2 else "high"
+            rule = "须在 11:00–13:30 或 17:00–19:30 开餐。" if auto else "须完整安排在 10:00–13:00 或 16:00–19:00。"
+            issues.append(issue("meal_window", severity, f"{item.get('title', '正餐')}{rule}", item.get("item_id")))
         if isinstance(day, int):
             meals.append((day * 1440 + start, item))
     meals.sort(key=lambda meal: meal[0])
     for (before, first), (after, second) in zip(meals, meals[1:]):
         if after - before < MEAL_GAP:
-            issues.append(issue("meal_spacing", "high", f"{first.get('title', '正餐')}与{second.get('title', '正餐')}开餐须至少间隔 4 小时。",
+            day = first.get("day")
+            severity = "medium" if auto and day == second.get("day") and meal_counts[day] > 2 else "high"
+            issues.append(issue("meal_spacing", severity, f"{first.get('title', '正餐')}与{second.get('title', '正餐')}开餐须至少间隔 4 小时。",
                                 [first.get("item_id"), second.get("item_id")]))
 
     for item in itinerary:
@@ -89,7 +106,8 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
             ),
         )
         for item in items:
-            if time_minutes(item.get("time_of_day")) is None:
+            start = _scheduled_minutes(item)
+            if start is None:
                 issues.append(
                     issue(
                         "missing_schedule_time",
@@ -98,6 +116,10 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
                         item.get("item_id"),
                     )
                 )
+            elif auto and trip_days and 1 <= day <= trip_days and item.get("category") in {"attraction", "food"}:
+                visit_date = date.fromordinal(date.fromisoformat(plan["start_date"]).toordinal() + day - 1)
+                if visit_start(item.get("place"), visit_date, start, number(item.get("duration_minutes"))) != start:
+                    issues.append(issue("opening_hours", "high", f"{item.get('title')}的时间与高德营业时段冲突。", item.get("item_id")))
         for previous, current in zip(ordered, ordered[1:]):
             previous_start = _scheduled_minutes(previous)
             current_start = _scheduled_minutes(current)
@@ -129,7 +151,7 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
                     day,
                 )
             )
-        if total_minutes > 600:
+        if total_minutes > 600 and not auto:
             issues.append(
                 issue(
                     "pace_risk",
@@ -157,7 +179,9 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
         from service.travel.planning import budget_summary
 
         home_location = planning.get("home_location") or plan.get("departure_city")
-        selected_hotel = next((x for x in planning.get("hotel_candidates") or [] if x.get("id") == planning.get("selected_hotel")), None)
+        from service.travel.planning import selected_hotel_ids
+
+        selected_hotel = next((x for x in planning.get("hotel_candidates") or [] if x.get("id") in selected_hotel_ids(planning)), None)
         missing_lodging = [x for x in itinerary if x.get("lodging_pending")]
         if missing_lodging:
             first_missing = next((x for x in missing_lodging if x.get("anchor_role") == "end"), missing_lodging[0])
@@ -169,6 +193,9 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
                              if x.get("choice") != "exclude" and x.get("category") != "hotel" and not x.get("place")]
         if planning.get("guide_auto") and unresolved_places:
             issues.append(issue("unresolved_places", "high", "、".join(activities["name"] for activities in planning.get("activities", []) if activities["id"] in unresolved_places) + "未找到有效位置，请补充地点线索后重新匹配。", unresolved_places))
+        if auto and planning.get("unresolved_spots"):
+            names = "、".join(item["name"] for item in planning["unresolved_spots"])
+            issues.append(issue("unresolved_places", "medium", f"{names}待定位，可在审核时手动搜索并添加。", None))
         for day in range(1, (trip_days or 0) + 1):
             ordered = sorted(by_day.get(day, []), key=lambda x: _scheduled_minutes(x) if _scheduled_minutes(x) is not None else 1440)
             expected_start = "home_anchor" if day == 1 else "hotel_anchor"
@@ -188,7 +215,8 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
                     previous_start = _scheduled_minutes(previous)
                     current_start = _scheduled_minutes(current)
                     travel_minutes = number(route.get("duration_minutes"))
-                    if previous_start is not None and current_start is not None and previous_start + number(previous.get("duration_minutes")) + travel_minutes > current_start:
+                    buffers = previous.get("exit_buffer", 0) + current.get("entry_buffer", 0)
+                    if previous_start is not None and current_start is not None and previous_start + number(previous.get("duration_minutes")) + travel_minutes + buffers > current_start:
                         issues.append(issue("transport_buffer", "high", f"第 {day} 天 {previous.get('title')} 至 {current.get('title')} 的交通缓冲不足。", [previous.get("item_id"), current.get("item_id")]))
         if planning.get("unplaced_activities") and (planning.get("generation") or {}).get("contract_version") != 3:
             missing = set(planning["unplaced_activities"])
@@ -207,7 +235,7 @@ def audit_plan(plan: dict[str, Any]) -> dict[str, Any]:
             issues.append(issue("route_estimate", severity, "地点间交通时间为临时估算，出行前请核对实时路线。", None))
         guided_budget = budget_summary(plan)
         for item in guided_budget["items"]:
-            if item.get("selection_changed"):
+            if item.get("selection_changed") and not auto:
                 issues.append(issue("purchased_item_changed", "high", f"已购买的 {item['label']} 不在当前选择中，请确认改签或保留。", item["reference_id"]))
         if budget > 0 and guided_budget["remaining"] < 0:
             issues.append(issue("budget_overrun", "high", f"当前估算与已付金额合计 {guided_budget['estimated_total']}，超过预算 {budget}。", None))

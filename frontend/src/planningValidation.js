@@ -23,7 +23,7 @@ export function activityIssues(plan, edits) {
     const duration = snapshot.details[item.id]?.duration_minutes ?? item.duration_minutes ?? 90;
     const tips = snapshot.details[item.id]?.visit_tips ?? item.visit_tips ?? '';
     const add = (code, message, blocking = true, field) => issues.push({ code, message: `${item.name}：${message}`, blocking, activityId: item.id, targetId: placeTarget(item.id), field });
-    if (category !== 'hotel' && (!Number.isInteger(duration) || duration < 30 || duration > 600)) add('duration', '停留时长须为 30–600 的整数分钟', true, 'duration_minutes');
+    if (category !== 'hotel' && (!Number.isInteger(duration) || duration < 1 || duration > 1440)) add('duration', '停留时长须为 1–1440 的整数分钟', true, 'duration_minutes');
     if (tips.length > 500) add('tips', '备注最长 500 字', true, 'visit_tips');
     if (!hasCoordinates(item.place)) add('location', item === hotel || choice === 'must' ? '请搜索并确认具体位置' : '位置未确认，将暂不安排', item === hotel || choice === 'must');
   }

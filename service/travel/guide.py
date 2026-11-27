@@ -22,7 +22,7 @@ def _object(properties):
 
 _TEXT = {"type": "string"}
 _DAY = {"type": "integer", "minimum": 1, "maximum": 365}
-_DURATION = {"type": "integer", "minimum": 30, "maximum": 600}
+_DURATION = {"type": "integer", "minimum": 1, "maximum": 1440}
 _PLACE_PROPERTIES = {
     "name": {"type": "string", "minLength": 1, "maxLength": 80},
     "category": {"type": "string", "enum": ["attraction", "food", "hotel", "lodging_area", "other"]},
@@ -208,7 +208,7 @@ def _parse_guide_data(data: Any, text: str) -> dict[str, Any]:
             continue
         seen.add(name.casefold())
         duration = item.get("duration_minutes")
-        if isinstance(duration, bool) or not isinstance(duration, int) or not 30 <= duration <= 600:
+        if isinstance(duration, bool) or not isinstance(duration, int) or not 1 <= duration <= 1440:
             duration = None
         ticket = item.get("ticket_required")
         if not isinstance(ticket, bool):
@@ -269,7 +269,7 @@ def _parse_guide_data(data: Any, text: str) -> dict[str, Any]:
             value["time_window"] = window
         elif kind == "duration":
             duration = constraint.get("duration_minutes")
-            if isinstance(duration, bool) or not isinstance(duration, int) or not 30 <= duration <= 600:
+            if isinstance(duration, bool) or not isinstance(duration, int) or not 1 <= duration <= 1440:
                 raise ValueError("Invalid guide duration constraint")
             value["duration_minutes"] = duration
         validated.append(value)

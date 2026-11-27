@@ -45,6 +45,16 @@ def check_database_on_startup() -> None:
         ) from exc
 
 
+def initialize_generation_storage() -> None:
+    """API 与生成 Worker 共用启动入口，依赖就绪后才开始处理请求。"""
+    from service.storage.redis_cache import check_redis_on_startup
+    from service.storage.xhs_candidates import ensure_schema as ensure_candidate_schema
+
+    # 先检查共用 Redis，候选模块随后初始化基础库并迁移自有表。
+    check_redis_on_startup()
+    ensure_candidate_schema()
+
+
 @lru_cache(maxsize=1)
 def _ensure_map_cache() -> None:
     with connect() as conn:

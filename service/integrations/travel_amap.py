@@ -264,6 +264,21 @@ def _request_amap_live(
 _photo_locks = tuple(Lock() for _ in range(32))
 
 
+def cached_place_photo_url(poi_id: str) -> str | None:
+    """从已有的 Redis 或高德详情缓存读取照片，不进行高德网络回源。"""
+    status, saved = poi_cache.read_poi_cache("photo", poi_id)
+    if status == "hit" and (url := poi_photo_url([{"url": saved}])):
+        return url
+    # 兼容以前已写入地图缓存的详情图。补图读取接口只消耗本地数据。
+    key = cache_key("/v5/place/detail", {"id": poi_id, "show_fields": "photos"})
+    data = read_map_cache(key, allow_expired=True)
+    if isinstance(data, dict):
+        for poi in data.get("pois") or []:
+            if isinstance(poi, dict) and poi.get("id") == poi_id:
+                return poi_photo_url(poi.get("photos"))
+    return None
+
+
 def place_photo_url(poi_id: str) -> str | None:
     status, cached = poi_cache.read_poi_cache("photo", poi_id)
     if status == "hit" and isinstance(cached, str) and cached.startswith("https://"):
@@ -348,28 +363,54 @@ def build_places_payload(query, max_results, language_code, region_code,
 
 def search_places(payload: dict) -> list[dict]:
     endpoint = "around" if "location" in payload else "text"
-    return request_amap(f"/v3/place/{endpoint}", payload).get("pois", [])
+    # 调用方仍可传旧参数，转换只发生在高德适配层。
+    aliases = {"city": "region", "citylimit": "city_limit", "offset": "page_size", "page": "page_num"}
+    params = {aliases.get(key, key): value for key, value in payload.items() if key != "extensions"}
+    params["show_fields"] = "business,photos"
+    return request_amap(f"/v5/place/{endpoint}", params).get("pois") or []
+
+
+def poi_photo_url(photos) -> str | None:
+    for photo in photos if isinstance(photos, list) else []:
+        url = photo.get("url") if isinstance(photo, dict) else None
+        if isinstance(url, str):
+            try:
+                parsed = urllib.parse.urlsplit(url)
+                if parsed.scheme == "https" and parsed.hostname and not parsed.username:
+                    return url
+            except ValueError:
+                continue
+    return None
+
+
+def _poi_number(value, maximum):
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if not isinstance(value, bool) and 0 <= number <= maximum else None
 
 
 def place_summary(place: dict) -> dict:
     lon, lat = coordinates(place["location"]).split(",")
-    business = place.get("biz_ext") or {}
-    rating = business.get("rating")
-    try:
-        per_person = float(business.get("cost"))
-        if not math.isfinite(per_person) or per_person <= 0:
-            per_person = None
-    except (TypeError, ValueError):
-        per_person = None
+    # 旧版详情响应仍可能带 biz_ext；v5 响应一律以 business 为准。
+    business = place.get("business", place.get("biz_ext"))
+    business = business if isinstance(business, dict) else {}
+    per_person = _poi_number(business.get("cost"), 9999999999.99)
+    def raw_text(value):
+        return value.strip() or None if isinstance(value, str) else None
     return {"place_id": place.get("id"), "name": place.get("name"),
-            "address": "".join(str(place.get(key) or "") for key in ("pname", "cityname", "adname", "address")) or place.get("name"),
+            "address": "".join(raw_text(place.get(key)) or "" for key in ("pname", "cityname", "adname", "address")) or place.get("name"),
             "latitude": float(lat), "longitude": float(lon), "coordinate_system": "GCJ-02",
-            "cityname": place.get("cityname"), "province": place.get("pname"),
-            "citycode": place.get("citycode"), "adcode": place.get("adcode"),
-            "rating": float(rating) if rating and rating != "[]" else None,
+            "cityname": raw_text(place.get("cityname")), "province": raw_text(place.get("pname")),
+            "citycode": raw_text(place.get("citycode")), "adcode": raw_text(place.get("adcode")),
+            "rating": _poi_number(business.get("rating"), 5),
             "cost_per_person": per_person,
+            "opentime_today": raw_text(business.get("opentime_today")),
+            "opentime_week": raw_text(business.get("opentime_week")),
+            "amap_photo_url": poi_photo_url(place.get("photos")),
             "user_rating_count": None, "price_level": None, "business_status": None,
-            "types": (place.get("type") or "").split(";"),
+            "types": (raw_text(place.get("type")) or "").split(";"),
             "amap_uri": "https://uri.amap.com/marker?" + urllib.parse.urlencode({"position": f"{lon},{lat}", "name": place.get("name", "")})}
 
 

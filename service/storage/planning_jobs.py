@@ -50,6 +50,19 @@ def ensure_jobs():
         except Exception as exc:
             if "duplicate" not in str(exc).lower() and "1060" not in str(exc):
                 raise
+        # 历史任务默认属于手动图。自动重试参数单独保存，不延长文字或图片的保留时间。
+        for field, definition in (
+            ("mode", "VARCHAR(16) NOT NULL DEFAULT 'manual'"),
+            ("warning", "TEXT NULL"),
+            ("auto_request_json", "JSON NULL"),
+        ):
+            cur.execute(f"SHOW COLUMNS FROM planning_jobs LIKE '{field}'")
+            if cur.fetchone() is None:
+                try:
+                    cur.execute(f"ALTER TABLE planning_jobs ADD COLUMN {field} {definition}")
+                except Exception as exc:
+                    if not exc.args or exc.args[0] != 1060:
+                        raise
         cur.execute("""CREATE TABLE IF NOT EXISTS planning_job_checkpoints (
             plan_id VARCHAR(191) PRIMARY KEY, input_hash CHAR(64) NOT NULL,
             state_json LONGTEXT NOT NULL, updated_at DATETIME NOT NULL
@@ -144,6 +157,7 @@ def read_job(plan_id):
         cur.execute("SELECT * FROM planning_jobs WHERE plan_id=%s", (plan_id,))
         row = cur.fetchone()
         if row:
+            row.pop("auto_request_json", None)
             updated = _utc_iso(row.get("updated_at")) or ""
             row["updated_at"] = updated
             row["created_at"] = _utc_iso(row.get("created_at")) or updated
@@ -160,6 +174,13 @@ def create_job(plan_id, payload, *, retry=False):
         plan = row_to_plan(row)
         cur.execute("SELECT * FROM planning_jobs WHERE plan_id=%s FOR UPDATE", (plan_id,))
         previous = cur.fetchone()
+        mode = payload.get("mode", "manual")
+        if retry and previous and previous.get("mode", "manual") != mode:
+            raise ValueError("请使用原模式重试，切换模式时请发起新生成")
+        if retry and previous and previous.get("mode", "manual") == mode == "xhs_auto":
+            saved_request = previous.get("auto_request_json")
+            if saved_request:
+                payload = json.loads(saved_request)
         digest = fingerprint({"plan": plan, "payload": payload})
         if previous and previous["status"] in {"queued", "running"}:
             if previous["input_hash"] != digest:
@@ -171,11 +192,14 @@ def create_job(plan_id, payload, *, retry=False):
             cur.execute("DELETE FROM planning_job_checkpoints WHERE plan_id=%s", (plan_id,))
         job_id = uuid4().hex
         cur.execute("""INSERT INTO planning_jobs
-            (plan_id,job_id,input_hash,status,stage,error,created_at,updated_at)
-            VALUES (%s,%s,%s,'queued','queued','',UTC_TIMESTAMP(),UTC_TIMESTAMP())
+            (plan_id,job_id,input_hash,status,stage,error,created_at,updated_at,mode,warning,auto_request_json)
+            VALUES (%s,%s,%s,'queued','queued','',UTC_TIMESTAMP(),UTC_TIMESTAMP(),%s,NULL,%s)
             ON DUPLICATE KEY UPDATE job_id=VALUES(job_id), input_hash=VALUES(input_hash),
-            status='queued',stage='queued',error='',
-            created_at=UTC_TIMESTAMP(),updated_at=UTC_TIMESTAMP()""", (plan_id, job_id, digest))
+            status='queued',stage='queued',error='', mode=VALUES(mode),warning=NULL,
+            auto_request_json=VALUES(auto_request_json),
+            created_at=UTC_TIMESTAMP(),updated_at=UTC_TIMESTAMP()""",
+                    (plan_id, job_id, digest, mode,
+                     json.dumps(payload, ensure_ascii=False) if mode == "xhs_auto" else None))
         cur.execute("""INSERT INTO planning_job_leases
             (plan_id,job_id,plan_json,payload_json,retry_requested,worker_id,lease_version,lease_expires_at)
             VALUES (%s,%s,%s,%s,%s,NULL,0,NULL) ON DUPLICATE KEY UPDATE
@@ -198,6 +222,10 @@ def update_job(plan_id, job_id, status, stage, error="", *, lease=None):
 
 
 def commit_result(plan_id, job_id, original, result, *, needs_input=None, lease=None):
+    regenerate = bool(original.get("itinerary")) and not needs_input
+    if regenerate:
+        from service.storage.review_checkpoints import ensure_review_checkpoints
+        ensure_review_checkpoints()
     with transaction() as conn, conn.cursor() as cur:
         cur.execute("SELECT * FROM travel_plans WHERE plan_id=%s FOR UPDATE", (plan_id,))
         row = cur.fetchone()
@@ -209,13 +237,24 @@ def commit_result(plan_id, job_id, original, result, *, needs_input=None, lease=
             raise ValueError("生成任务已失效")
         if lease is not None:
             _assert_lease(cur, plan_id, job_id, lease)
-        cur.execute("""UPDATE travel_plans SET itinerary=%s,routes=%s,planning=%s,budget_items=%s,
+        planning = dict(result.get("planning") or {})
+        if regenerate:
+            # 成功覆盖时同时清理旧预算明细和审核状态，顶层预算上限不在此 UPDATE 中。
+            planning.update(stage="review", purchases=[])
+            planning.pop("roadbook", None)
+            cur.execute("DELETE FROM review_checkpoints WHERE plan_id=%s AND status IN ('undo_ready','paused')",
+                        (plan_id,))
+        result = {**result, "planning": planning, **({"budget_items": []} if regenerate else {})}
+        cur.execute("""UPDATE travel_plans SET itinerary=%s,routes=%s,planning=%s,budget_items=%s,pace=%s,
             updated_at=UTC_TIMESTAMP() WHERE plan_id=%s""",
             tuple(json.dumps(compact_routes(result.get(k) or []) if k == "routes" else
                              result.get(k, [] if k != "planning" else {}), ensure_ascii=False)
-                  for k in ("itinerary", "routes", "planning", "budget_items")) + (plan_id,))
-        cur.execute("UPDATE planning_jobs SET status=%s,stage=%s,error=%s,updated_at=UTC_TIMESTAMP() WHERE plan_id=%s AND job_id=%s",
-                    ('needs_input' if needs_input else 'completed', 'prepare_draft' if needs_input else 'completed', needs_input or '', plan_id, job_id))
+                  for k in ("itinerary", "routes", "planning", "budget_items"))
+                    + (result.get("pace", original["pace"]), plan_id))
+        warnings = planning.get("generation_warnings") or []
+        warning = "；".join(warnings) if not needs_input else None
+        cur.execute("UPDATE planning_jobs SET status=%s,stage=%s,error=%s,warning=%s,updated_at=UTC_TIMESTAMP() WHERE plan_id=%s AND job_id=%s",
+                    ('needs_input' if needs_input else 'completed', 'prepare_draft' if needs_input else 'completed', needs_input or '', warning, plan_id, job_id))
         cur.execute("DELETE FROM planning_job_checkpoints WHERE plan_id=%s", (plan_id,))
         if lease is not None:
             cur.execute("DELETE FROM planning_job_leases WHERE plan_id=%s AND job_id=%s", (plan_id, job_id))

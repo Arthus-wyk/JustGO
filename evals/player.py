@@ -32,6 +32,29 @@ class CassettePlayer:
     is_replay = True
     is_record = False
 
+    def handle_xhs(self, method, parameters, _live_call):
+        """按稳定请求键重放小红书 JSON 或图片结果，并保留降级所需的错误类型。"""
+        from service.xhs_sign.xhs_service import XHSCookieExpiredError, XHSFetchError
+
+        # 严格按搜索参数或笔记 ID 回放，缺失时记录阻塞原因。
+        key = (method, tuple(parameters))
+        with self._lock:
+            queue = self._xhs_by_request.get(key)
+            if not queue:
+                miss = CassetteMissError("xhs", str(key))
+                if self.first_miss is None:
+                    self.first_miss = miss
+                raise miss
+            entry = queue.popleft()
+        if entry.get("error_type") == "XHSCookieExpiredError":
+            raise XHSCookieExpiredError("回放的小红书 Cookie 错误")
+        if entry.get("error_type") == "ImageDownloadError":
+            from service.integrations.xhs_images import ImageDownloadError
+            raise ImageDownloadError("回放的小红书图片下载错误", entry.get("status_code"))
+        if entry.get("error_type"):
+            raise XHSFetchError("回放的小红书请求错误")
+        return deepcopy(entry["response"])
+
     def __init__(
         self,
         cassette: dict[str, Any],
@@ -51,6 +74,9 @@ class CassettePlayer:
         self._lock = Lock()
 
         interactions = self.cassette.get("interactions") or {}
+        self._xhs_by_request = defaultdict(deque)
+        for entry in interactions.get("xhs") or ():
+            self._xhs_by_request[(entry["method"], tuple(entry["parameters"]))].append(entry)
 
         # LLM indices: exact request_key queue + (stage, role) sequence queue + global fallback queue.
         self._llm_by_key: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
@@ -267,6 +293,17 @@ class CassettePlayer:
                 source = "override"
             else:
                 queue = self._amap_by_key.get(key)
+                # 旧手动行程录制使用 POI v3。只有等价的 v5 搜索参数才允许复用旧响应。
+                if (not queue and key not in self._amap_last_ok and path in {"/v5/place/text", "/v5/place/around"}
+                        and params.get("show_fields") == "business,photos"
+                        and set(params) <= {"keywords", "region", "page_size", "location", "radius", "show_fields"}):
+                    aliases = {"region": "city", "page_size": "offset"}
+                    legacy_params = {aliases.get(name, name): value for name, value in params.items() if name != "show_fields"}
+                    legacy_params["extensions"] = "all"
+                    legacy_key = amap_request_key(path.replace("/v5/", "/v3/"), legacy_params, image=image)
+                    if legacy_key in self._amap_by_key or legacy_key in self._amap_last_ok:
+                        key = legacy_key
+                        queue = self._amap_by_key.get(key)
                 if queue:
                     entry = queue.popleft()
                     if entry.get("outcome", "ok") == "ok":

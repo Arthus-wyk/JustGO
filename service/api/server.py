@@ -25,7 +25,7 @@ from agent.chat.review.workflow import ReviewWorkflow
 from agent.planning.implementations.roadbook import generate_roadbook, roadbook_signature, roadbook_snapshot
 from service.runtime_logs import event_entries, list_runs, read_run
 from service.storage.travel_db import (
-    delete_plan, get_plan,
+    delete_plan, get_plan, initialize_generation_storage,
     list_plan_summaries, save_plan,
 )
 from service.travel.itinerary_audit import audit_plan
@@ -34,7 +34,7 @@ from service.travel.planning import create_draft, itinerary_sheet
 from service.travel.map_planning import day_map, roadbook_map
 from service.storage import generation_queue, planning_jobs, review_undo
 from service.travel.review import REVIEW_ACTIONS, save_review_action
-from service.integrations.travel_amap import place_photo_url, retry_amap_call
+from service.integrations.travel_amap import cached_place_photo_url, retry_amap_call
 from service.mcp.server import amap_search_places
 from service.storage.travel_db import read_map_cache
 from service.utils.model_client import AVAILABLE_MODELS, create_model_client, validate_model
@@ -93,10 +93,16 @@ def _require_local_review(request: Request) -> None:
         raise HTTPException(status_code=403, detail="路线助手仅供本机开发联调。")
 
 
-def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_enabled: bool = False) -> FastAPI:
+def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_enabled: bool = False,
+               recover_jobs_on_startup: bool = False) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         try:
+            # 建库、迁移和 Redis 探测都是同步 I/O，放到线程中执行，失败则中止应用启动。
+            await asyncio.to_thread(initialize_generation_storage)
+            # 命令行启动也要先验证依赖，确保 Redis 未就绪时不会提前修改中断任务的状态。
+            if recover_jobs_on_startup:
+                await asyncio.to_thread(planning_jobs.recover_jobs)
             yield
         finally:
             flush_observability()
@@ -338,15 +344,30 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
 
     @app.get("/api/maps/place-photos/{poi_id}")
     def place_photo(poi_id: str):
+        """优先返回本地实景图字节，再读持久化高德图；缓存均缺失时返回 404。"""
+        from pymysql import MySQLError
+        from service.storage.xhs_candidates import persisted_amap_photo
+        from service.travel.xhs_photos import read_spot_image
+
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", poi_id):
             raise HTTPException(status_code=404, detail="Place photo not found")
+        image = read_spot_image(poi_id)
+        if image:
+            return Response(image.content, media_type=image.media_type,
+                            headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"})
         try:
-            url = place_photo_url(poi_id)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail="Place photo temporarily unavailable") from exc
+            url = persisted_amap_photo(poi_id)
+        except (MySQLError, OSError, ValueError, RuntimeError):
+            url = None  # 候选存储暂时不可用时，仍可使用其他已保存的高德图片缓存。
+        try:
+            # 加载审核页不触发地图网络查图；无本地图时让前端直接使用占位。
+            url = url or cached_place_photo_url(poi_id)
+        except (MySQLError, OSError, RuntimeError, ValueError):
+            url = None
         if not url:
-            raise HTTPException(status_code=404, detail="Place photo not found")
-        return RedirectResponse(url, headers={"Cache-Control": "private, max-age=3600"})
+            raise HTTPException(status_code=404, detail="Place photo not found", headers={"Cache-Control": "no-store"})
+        # 避免缓存高德重定向，刷新审核页时才能立即看到后台产生的小红书字节。
+        return RedirectResponse(url, headers={"Cache-Control": "private, no-cache"})
 
     @app.get("/api/plans/{plan_id}/sheet")
     def plan_sheet(plan_id: str):
@@ -389,12 +410,30 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
 
     @app.post("/api/plans/{plan_id}/generation")
     def generate_from_guide(plan_id: str, payload: dict = Body(...), retry: bool = False):
-        if not isinstance(payload.get("text", ""), str) or len(payload.get("text", "")) > 20000:
-            raise ValueError("攻略文字最长 20000 字")
-        if not payload.get("image_base64") and not payload.get("text", "").strip():
-            raise ValueError("请上传攻略图片或填写攻略文字")
-        if "model" in payload:
-            validate_model(payload["model"])
+        from service.config import get_env_or_dotenv
+
+        mode = payload.get("mode", "manual")
+        if mode not in ("manual", "xhs_auto"):
+            raise ValueError("不支持的攻略生成模式")
+        if mode == "xhs_auto":
+            # 默认停接自动任务，待后续采集和排程节点接入并验收后再开启。
+            if get_env_or_dotenv("TRAVEL_XHS_GENERATION", "off") != "on":
+                raise HTTPException(503, "小红书自动生成暂未开放")
+            if payload.get("pace") not in ("relaxed", "moderate", "active"):
+                raise ValueError("请选择有效的步调")
+            if payload.get("hotel_strategy") not in ("single", "multi"):
+                raise ValueError("请选择有效的住宿策略")
+            validate_model(payload.get("model"))
+            payload = {key: payload[key] for key in ("mode", "model", "pace", "hotel_strategy")}
+        else:
+            if not isinstance(payload.get("text", ""), str) or len(payload.get("text", "")) > 20000:
+                raise ValueError("攻略文字最长 20000 字")
+            if not payload.get("image_base64") and not payload.get("text", "").strip():
+                raise ValueError("请上传攻略图片或填写攻略文字")
+            if "model" in payload:
+                validate_model(payload["model"])
+            # 显式 manual 和旧客户端省略 mode 的请求共用原任务指纹。
+            payload = {key: value for key, value in payload.items() if key != "mode"}
         job_id, created_plan = planning_jobs.create_job(plan_id, payload, retry=retry)
         if created_plan is not None:
             generation_queue.notify_worker()
@@ -622,8 +661,7 @@ def main() -> None:
     if args.review_assistant_local and not is_loopback:
         raise SystemExit("The local review assistant requires a loopback host.")
     review_enabled = is_loopback and args.review_assistant_local is not False
-    planning_jobs.recover_jobs()
-    uvicorn.run(create_app(args.server.resolve(), review_enabled=review_enabled),
+    uvicorn.run(create_app(args.server.resolve(), review_enabled=review_enabled, recover_jobs_on_startup=True),
                 host=args.host, port=args.port, proxy_headers=not review_enabled)
 
 

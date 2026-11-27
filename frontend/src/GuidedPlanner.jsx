@@ -282,8 +282,7 @@ export function PlanningPage({ api, refreshPlans }) {
   const [plan, setPlan] = useState(null);
   const [selection, setSelection] = useState({ outbound: "", return: "" });
   const [kinds, setKinds] = useState({ outbound: "train", return: "train" });
-  const [driveDepartures, setDriveDepartures] = useState({ outbound: "07:00", return: "17:00" });
-  const [vehicles, setVehicles] = useState(1);
+  const [transportTimes, setTransportTimes] = useState({ arrive_time: "", depart_time: "" });
   const [guideText, setGuideText] = useState("");
   const [busy, setBusy] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -315,19 +314,15 @@ export function PlanningPage({ api, refreshPlans }) {
     setDirty(false);
     const selected = state.selected_transport || {};
     const transports = state.transport_candidates || [];
-    const nextKinds = Object.fromEntries(
-      ["outbound", "return"].map((direction) => [
-        direction,
-        transports.find((item) => item.id === selected[direction])?.kind || "train",
-      ])
-    );
-    setKinds(nextKinds);
-    setSelection({
-      outbound: selected.outbound || transports.find((item) => item.direction === "outbound" && item.kind === nextKinds.outbound)?.id || "",
-      return: selected.return || transports.find((item) => item.direction === "return" && item.kind === nextKinds.return)?.id || "",
-    });
-    setDriveDepartures({ outbound: "07:00", return: "17:00", ...state.drive_departures });
-    setVehicles(state.vehicles || 1);
+    // 已保存的旧自驾或大巴记录不作为重新选择的默认班次。
+    const supported = transports.filter((item) => ["train", "flight"].includes(item.kind));
+    const picked = Object.fromEntries(["outbound", "return"].map((direction) => [
+      direction, supported.find((item) => item.id === selected[direction]) ||
+        supported.find((item) => item.direction === direction),
+    ]));
+    setKinds({ outbound: picked.outbound?.kind || "train", return: picked.return?.kind || "train" });
+    setSelection({ outbound: picked.outbound?.id || "", return: picked.return?.id || "" });
+    setTransportTimes({ arrive_time: "", depart_time: "" });
   }
 
   useEffect(() => {
@@ -430,12 +425,7 @@ export function PlanningPage({ api, refreshPlans }) {
   }
 
   function changeKind(direction, kind) {
-    const nextKinds =
-      kind === "drive"
-        ? { outbound: "drive", return: "drive" }
-        : kinds[direction] === "drive"
-          ? { outbound: kind, return: kind }
-          : { ...kinds, [direction]: kind };
+    const nextKinds = { ...kinds, [direction]: kind };
     setKinds(nextKinds);
     setSelection((current) =>
       Object.fromEntries(
@@ -465,8 +455,7 @@ export function PlanningPage({ api, refreshPlans }) {
   const stage = state.stage || "requirements";
   const canReview = ["review", "confirmed"].includes(stage);
   const displayStage = viewingActivities && canReview ? "activities" : stage;
-  const driving = kinds.outbound === "drive";
-  const transportProblems = transportIssues(selection, driving, vehicles, driveDepartures);
+  const transportProblems = transportIssues(selection, false);
   if (stage === "review" && !viewingActivities) return <p role="status">正在打开路线审阅…</p>;
 
   return (
@@ -615,7 +604,7 @@ export function PlanningPage({ api, refreshPlans }) {
                         value={kinds[direction]}
                         onChange={(e) => changeKind(direction, e.target.value)}
                       >
-                        {Object.entries(transportLabels).map(([kind, label]) => (
+                        {Object.entries(transportLabels).filter(([kind]) => ["train", "flight"].includes(kind)).map(([kind, label]) => (
                           <option key={kind} value={kind}>
                             {label}
                           </option>
@@ -642,38 +631,16 @@ export function PlanningPage({ api, refreshPlans }) {
                 </div>
               ))}
             </div>
-            {driving && (
-              <>
-                <p className="guided-note">自驾往返联动，市内移动默认驾车，费用按车辆核算。</p>
-                <div className="guided-drive-inputs" id="drive-inputs">
-                  <label>
-                    车辆数
-                    <input
-                      type="number"
-                      min="1"
-                      max="100"
-                      step="1"
-                      value={vehicles}
-                      onChange={(e) => setVehicles(e.target.value)}
-                    />
-                  </label>
-                  {[
-                    ["outbound", "去程出发时间"],
-                    ["return", "返程出发时间"],
-                  ].map(([direction, label]) => (
-                    <label key={direction}>
-                      {label}
-                      <input
-                        type="time"
-                        required
-                        value={driveDepartures[direction]}
-                        onChange={(e) => setDriveDepartures((current) => ({ ...current, [direction]: e.target.value }))}
-                      />
-                    </label>
-                  ))}
-                </div>
-              </>
-            )}
+            <div className="guided-drive-inputs">
+              {[["arrive_time", "自定义去程到达时间"], ["depart_time", "自定义返程出发时间"]].map(([field, label]) => (
+                <label key={field}>
+                  {label}
+                  <input type="time" value={transportTimes[field]} onChange={(event) =>
+                    setTransportTimes((current) => ({ ...current, [field]: event.target.value }))} />
+                </label>
+              ))}
+            </div>
+            <p className="guided-note">自定义时刻沿用参考班次的用时，请选择当日出发和抵达的时刻。</p>
             <IssueList issues={transportProblems} />
             <div className="guided-actions">
               <button
@@ -683,7 +650,7 @@ export function PlanningPage({ api, refreshPlans }) {
                   action("choose_candidates", {
                     ...selection,
                     fast_guide: true,
-                    ...(driving ? { drive_departures: driveDepartures, vehicles: Number(vehicles) } : {}),
+                    ...Object.fromEntries(Object.entries(transportTimes).filter(([, value]) => value)),
                   })
                 }
               >
@@ -699,6 +666,9 @@ export function PlanningPage({ api, refreshPlans }) {
           api={api}
           planId={planId}
           destination={plan.destination}
+          tripDays={Math.round((Date.parse(plan.end_date) - Date.parse(plan.start_date)) / 86400000) + 1}
+          initialPace={plan.pace}
+          hasItinerary={Boolean(plan.itinerary?.length)}
           initialJobId={generationJobId}
           text={guideText}
           onText={setGuideText}
@@ -829,8 +799,8 @@ export function ActivityDetailsEditor({ item, onEdit, busy, live = false, draft 
           <input
             name="duration_minutes"
             type="number"
-            min="30"
-            max="600"
+            min="1"
+            max="1440"
             step="1"
             defaultValue={draft?.values.duration_minutes ?? (item.duration_minutes || 90)}
             required
@@ -965,7 +935,7 @@ function SheetDay({ api, planId, title, day, items, routes, date, active }) {
                           约 {item.duration_minutes || 90} 分钟 · {categoryLabels[item.category]}
                           {item.category === "attraction"
                             ? ` · 门票${item.ticket_required == null ? "待确认" : item.ticket_required ? "需要" : "无需"}`
-                            : item.category === "food" && item.place?.cost_per_person
+                            : item.category === "food" && item.place?.cost_per_person != null
                               ? ` · 地图人均 ¥${item.place.cost_per_person}`
                               : ` · 费用${item.estimated_cost > 0 ? ` ¥${item.estimated_cost}` : "待定"}`}
                           {item.category === "attraction" &&

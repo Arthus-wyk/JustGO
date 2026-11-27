@@ -32,7 +32,9 @@ class AmapTests(unittest.TestCase):
             ("B2", [], None),
         ):
             data = {"status": "1", "pois": [{"id": poi_id, "photos": photos}]}
-            with patch.object(amap, "AMAP_API_KEY", "secret"), patch.object(
+            # 这里验证的是高德请求与 MySQL 缓存的配合，Redis 由独立存储测试覆盖。
+            with patch.object(amap.poi_cache, "read_poi_cache", return_value=("bypass", None)), \
+                    patch.object(amap, "AMAP_API_KEY", "secret"), patch.object(
                 amap.urllib.request, "urlopen", return_value=self.response(json.dumps(data).encode()),
             ) as request:
                 self.assertEqual(amap.place_photo_url(poi_id), expected)
@@ -98,7 +100,7 @@ class AmapTests(unittest.TestCase):
         self.assertIsNone(error)
         with patch.object(amap, "request_amap", return_value={"pois": []}) as call:
             amap.search_places(payload)
-            self.assertEqual(call.call_args.args[0], "/v3/place/around")
+            self.assertEqual(call.call_args.args[0], "/v5/place/around")
             self.assertEqual(payload["offset"], 20)
         args[5] = None
         self.assertFalse(amap.build_places_payload(*args)[1]["success"])
@@ -125,7 +127,7 @@ class AmapTests(unittest.TestCase):
                 self.assertTrue(server.amap_search_places(query, region_code=region)["success"])
                 payload = request.call_args.args[1]
                 self.assertEqual(payload["keywords"], expected)
-                self.assertEqual(payload["city"], region)
+                self.assertEqual(payload["region"], region)
 
     def test_geocoding_and_empty_result(self):
         with patch.object(amap, "request_amap", return_value={"geocodes": []}) as call:

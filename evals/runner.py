@@ -66,9 +66,17 @@ def _resolve_model_name(cassette: dict[str, Any], payload: dict[str, Any]) -> st
 
 
 def _resolve_cut_point_state(cassette: dict[str, Any], from_stage: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if from_stage not in PLANNING_STAGES:
-        raise ValueError(f"Unknown planning stage: {from_stage!r}. Expected one of {PLANNING_STAGES}")
-    if from_stage == "coordinator":
+    stages = PLANNING_STAGES
+    predecessor = _PLANNING_PREDECESSOR
+    if payload.get("mode") == "xhs_auto":
+        from agent.planning.runtime.xhs_graph import XHS_STAGES
+        stages = XHS_STAGES
+        predecessor = dict(zip(stages[1:], stages))
+        if from_stage == "coordinator":
+            from_stage = stages[0]
+    if from_stage not in stages:
+        raise ValueError(f"Unknown planning stage: {from_stage!r}. Expected one of {stages}")
+    if from_stage == stages[0]:
         initial_input = cassette["input"]
         return {
             "plan": deepcopy(initial_input["plan"]),
@@ -79,7 +87,7 @@ def _resolve_cut_point_state(cassette: dict[str, Any], from_stage: str, payload:
     checkpoints = cassette.get("checkpoints") or {}
     state = checkpoints.get(f"before_{from_stage}")
     if state is None:
-        prev = _PLANNING_PREDECESSOR.get(from_stage)
+        prev = predecessor.get(from_stage)
         if prev:
             state = checkpoints.get(f"after_{prev}")
     if state is None:
@@ -102,7 +110,11 @@ def _execute_planning_graph(
     to_stage: str | None = None,
     recorder: CassetteRecorder | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    if to_stage is not None and to_stage not in PLANNING_STAGES:
+    graph, stages = GRAPH, PLANNING_STAGES
+    if (initial.get("payload") or {}).get("mode") == "xhs_auto":
+        from agent.planning.runtime.xhs_graph import XHS_GRAPH, XHS_STAGES
+        graph, stages = XHS_GRAPH, XHS_STAGES
+    if to_stage is not None and to_stage not in stages:
         raise ValueError(f"Unknown planning to_stage: {to_stage!r}")
     token = selected_model.set(model)
     latest = deepcopy(initial)
@@ -110,7 +122,7 @@ def _execute_planning_graph(
     seen_before: set[str] = set()
     step_started = perf_counter()
     try:
-        for mode, chunk in GRAPH.stream(initial, stream_mode=["updates", "values"]):
+        for mode, chunk in graph.stream(initial, stream_mode=["updates", "values"]):
             if mode == "updates" and isinstance(chunk, dict):
                 elapsed_ms = round((perf_counter() - step_started) * 1000, 2)
                 for node_name in chunk.keys():
@@ -148,7 +160,7 @@ def record_planning_run(
     status = "completed"
     error_info = None
     outcome_state: dict[str, Any] = initial
-    with activate_replay_hooks(llm=recorder, amap=recorder, ocr=recorder, deterministic=True):
+    with activate_replay_hooks(llm=recorder, amap=recorder, ocr=recorder, xhs=recorder, deterministic=True):
         try:
             outcome_state, _ = _execute_planning_graph(initial, model=model, recorder=recorder)
         except GuideNeedsInput as exc:
@@ -213,6 +225,7 @@ def replay_planning_cassette(
             llm=player,
             amap=player,
             ocr=player,
+            xhs=player,
             deterministic=True,
             fast_sleep=True,
         ):

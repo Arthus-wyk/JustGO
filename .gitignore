@@ -21,6 +21,10 @@ frontend/.idea/
 data
 /logs/
 /tests/*
+!/tests/test_xhs_candidate_storage.py
+!/tests/test_xhs_generation_contracts.py
+!/tests/test_xhs_pre_meal.py
+!/tests/test_xhs_dining_photos.py
 /evals/cassettes/
 
 .uv-cache/
