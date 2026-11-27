@@ -1,0 +1,26 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local config and IDE files
+.env
+frontend/.env.local
+.idea/
+
+# Frontend dependencies and build output
+frontend/node_modules/
+frontend/dist/
+frontend/.idea/
+data
+/logs/
+/tests/*
+/evals/cassettes/
+
+.uv-cache/

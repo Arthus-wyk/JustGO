@@ -1,0 +1,1442 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-11-25T08:16:33.536762+00:00",
+  "suite": "all",
+  "config": {
+    "cassettes": "D:\\Python_Program\\Travel-Planner\\evals\\cassettes",
+    "from_stage": null,
+    "to_stage": null,
+    "review_cut_point": "full_turn",
+    "match_mode": "stage_seq",
+    "on_miss": "strict",
+    "baseline": null
+  },
+  "summary": {
+    "overall_verdict": "UNCHANGED",
+    "total_cases": 8,
+    "hard_gates_passed": 7,
+    "average_score": 85.16,
+    "verdict_counts": {
+      "IMPROVED": 0,
+      "UNCHANGED": 8,
+      "REGRESSED": 0,
+      "BLOCKED": 0
+    }
+  },
+  "cases": [
+    {
+      "case_id": "hangzhou_1d_retry_recovery",
+      "workflow": "planning",
+      "cut_point": {
+        "from_stage": "coordinator",
+        "to_stage": null
+      },
+      "status": "completed",
+      "error": null,
+      "hard_gates": [
+        {
+          "rule": "execution_status",
+          "passed": true,
+          "severity": "critical",
+          "detail": "status=completed (expected=completed)"
+        },
+        {
+          "rule": "place_coverage",
+          "passed": true,
+          "severity": "critical",
+          "detail": "scheduled=2/2, missing=0, duplicate=0"
+        },
+        {
+          "rule": "no_ordering_fallback",
+          "passed": true,
+          "severity": "critical",
+          "detail": "fallback_or_revision_failed=0"
+        },
+        {
+          "rule": "core_schedule_invariants",
+          "passed": true,
+          "severity": "critical",
+          "detail": "core_schedule_issues=0"
+        },
+        {
+          "rule": "meal_rules",
+          "passed": true,
+          "severity": "critical",
+          "detail": "meal_issues=0"
+        },
+        {
+          "rule": "hard_guide_constraints",
+          "passed": true,
+          "severity": "critical",
+          "detail": "satisfied=2/2"
+        },
+        {
+          "rule": "no_unverified_simulation",
+          "passed": true,
+          "severity": "critical",
+          "detail": "unresolved_activity=0"
+        }
+      ],
+      "hard_passed": true,
+      "score": 95.0,
+      "metrics": {
+        "status": "completed",
+        "trace_steps": 12,
+        "attempts": 2,
+        "revision_attempts": 1,
+        "optimization_applied": true,
+        "itinerary_items": 6,
+        "eligible_places": 2,
+        "scheduled_places": 2,
+        "missing_places": 0,
+        "duplicate_places": 0,
+        "high_issues": 0,
+        "medium_issues": 1,
+        "low_issues": 0,
+        "issue_types": {
+          "unknown_transport_cost": 1
+        },
+        "hard_constraints_total": 2,
+        "hard_constraints_satisfied": 2,
+        "hard_constraint_pass_rate": 1.0,
+        "soft_constraints_total": 0,
+        "soft_constraints_satisfied": 0,
+        "route_count": 5,
+        "provisional_route_count": 0,
+        "provisional_route_ratio": 0.0,
+        "total_travel_minutes": 50,
+        "max_day_active_minutes": 200,
+        "llm_calls": 3,
+        "amap_calls": 51,
+        "ocr_calls": 0,
+        "errors_replayed": 1,
+        "input_tokens": 1140,
+        "output_tokens": 220,
+        "total_tokens": 1360,
+        "local_duration_ms": 3739.89,
+        "route_stage_ms": 1921.15,
+        "schedule_stage_ms": 2.27,
+        "audit_stage_ms": 3.2,
+        "normalized_itinerary": [
+          {
+            "day": 1,
+            "stops": [
+              {
+                "title": "从家出发",
+                "category": "home_anchor",
+                "time_of_day": "06:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "火车前往杭州",
+                "category": "intercity_transport",
+                "time_of_day": "07:30",
+                "day_offset": 0,
+                "duration_minutes": 120
+              },
+              {
+                "title": "西湖风景名胜区",
+                "category": "attraction",
+                "time_of_day": "09:40",
+                "day_offset": 0,
+                "duration_minutes": 90
+              },
+              {
+                "title": "楼外楼(孤山路店)",
+                "category": "food",
+                "time_of_day": "11:20",
+                "day_offset": 0,
+                "duration_minutes": 60
+              },
+              {
+                "title": "火车返回上海",
+                "category": "intercity_transport",
+                "time_of_day": "19:30",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "回到家",
+                "category": "home_anchor",
+                "time_of_day": "20:10",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "semantic": null,
+      "comparison": {
+        "case_id": "hangzhou_1d_retry_recovery",
+        "verdict": "UNCHANGED",
+        "reasons": [
+          "Matches baseline"
+        ],
+        "deltas": {
+          "score_delta": 0.0,
+          "high_issues_delta": 0,
+          "medium_issues_delta": 0,
+          "hard_constraint_pass_rate_delta": 0.0,
+          "llm_calls_delta": 0,
+          "amap_calls_delta": 0,
+          "attempts_delta": 0,
+          "total_travel_minutes_delta": 0,
+          "issue_changes": {
+            "added": {},
+            "resolved": {}
+          },
+          "regressed_gates": [],
+          "fixed_gates": []
+        },
+        "itinerary_changed": false
+      }
+    },
+    {
+      "case_id": "hangzhou_2d_guide_normal",
+      "workflow": "planning",
+      "cut_point": {
+        "from_stage": "coordinator",
+        "to_stage": null
+      },
+      "status": "completed",
+      "error": null,
+      "hard_gates": [
+        {
+          "rule": "execution_status",
+          "passed": true,
+          "severity": "critical",
+          "detail": "status=completed (expected=completed)"
+        },
+        {
+          "rule": "place_coverage",
+          "passed": true,
+          "severity": "critical",
+          "detail": "scheduled=3/3, missing=0, duplicate=0"
+        },
+        {
+          "rule": "no_ordering_fallback",
+          "passed": true,
+          "severity": "critical",
+          "detail": "fallback_or_revision_failed=0"
+        },
+        {
+          "rule": "core_schedule_invariants",
+          "passed": true,
+          "severity": "critical",
+          "detail": "core_schedule_issues=0"
+        },
+        {
+          "rule": "meal_rules",
+          "passed": true,
+          "severity": "critical",
+          "detail": "meal_issues=0"
+        },
+        {
+          "rule": "hard_guide_constraints",
+          "passed": true,
+          "severity": "critical",
+          "detail": "satisfied=3/3"
+        },
+        {
+          "rule": "no_unverified_simulation",
+          "passed": true,
+          "severity": "critical",
+          "detail": "unresolved_activity=0"
+        }
+      ],
+      "hard_passed": true,
+      "score": 90.5,
+      "metrics": {
+        "status": "completed",
+        "trace_steps": 11,
+        "attempts": 1,
+        "revision_attempts": 1,
+        "optimization_applied": true,
+        "itinerary_items": 10,
+        "eligible_places": 3,
+        "scheduled_places": 3,
+        "missing_places": 0,
+        "duplicate_places": 0,
+        "high_issues": 0,
+        "medium_issues": 3,
+        "low_issues": 1,
+        "issue_types": {
+          "meal_gap": 1,
+          "unknown_hotel_cost": 1,
+          "unknown_ticket_cost": 1,
+          "unknown_transport_cost": 1
+        },
+        "hard_constraints_total": 3,
+        "hard_constraints_satisfied": 3,
+        "hard_constraint_pass_rate": 1.0,
+        "soft_constraints_total": 0,
+        "soft_constraints_satisfied": 0,
+        "route_count": 8,
+        "provisional_route_count": 0,
+        "provisional_route_ratio": 0.0,
+        "total_travel_minutes": 80,
+        "max_day_active_minutes": 200,
+        "llm_calls": 2,
+        "amap_calls": 67,
+        "ocr_calls": 0,
+        "errors_replayed": 0,
+        "input_tokens": 720,
+        "output_tokens": 165,
+        "total_tokens": 885,
+        "local_duration_ms": 87.75,
+        "route_stage_ms": 26.22,
+        "schedule_stage_ms": 3.1,
+        "audit_stage_ms": 4.52,
+        "normalized_itinerary": [
+          {
+            "day": 1,
+            "stops": [
+              {
+                "title": "从家出发",
+                "category": "home_anchor",
+                "time_of_day": "06:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "火车前往杭州",
+                "category": "intercity_transport",
+                "time_of_day": "07:30",
+                "day_offset": 0,
+                "duration_minutes": 120
+              },
+              {
+                "title": "抵达酒店",
+                "category": "hotel_arrival",
+                "time_of_day": "09:40",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "西湖风景名胜区",
+                "category": "attraction",
+                "time_of_day": "09:50",
+                "day_offset": 0,
+                "duration_minutes": 90
+              },
+              {
+                "title": "楼外楼(孤山路店)",
+                "category": "food",
+                "time_of_day": "11:30",
+                "day_offset": 0,
+                "duration_minutes": 60
+              },
+              {
+                "title": "返回酒店",
+                "category": "hotel_anchor",
+                "time_of_day": "12:40",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          },
+          {
+            "day": 2,
+            "stops": [
+              {
+                "title": "从酒店出发",
+                "category": "hotel_anchor",
+                "time_of_day": "08:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "灵隐寺",
+                "category": "attraction",
+                "time_of_day": "08:10",
+                "day_offset": 0,
+                "duration_minutes": 90
+              },
+              {
+                "title": "火车返回上海",
+                "category": "intercity_transport",
+                "time_of_day": "19:30",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "回到家",
+                "category": "home_anchor",
+                "time_of_day": "20:10",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "semantic": null,
+      "comparison": {
+        "case_id": "hangzhou_2d_guide_normal",
+        "verdict": "UNCHANGED",
+        "reasons": [
+          "Matches baseline"
+        ],
+        "deltas": {
+          "score_delta": 0.0,
+          "high_issues_delta": 0,
+          "medium_issues_delta": 0,
+          "hard_constraint_pass_rate_delta": 0.0,
+          "llm_calls_delta": 0,
+          "amap_calls_delta": 0,
+          "attempts_delta": 0,
+          "total_travel_minutes_delta": 0,
+          "issue_changes": {
+            "added": {},
+            "resolved": {}
+          },
+          "regressed_gates": [],
+          "fixed_gates": []
+        },
+        "itinerary_changed": false
+      }
+    },
+    {
+      "case_id": "hangzhou_2d_ocr_image",
+      "workflow": "planning",
+      "cut_point": {
+        "from_stage": "coordinator",
+        "to_stage": null
+      },
+      "status": "completed",
+      "error": null,
+      "hard_gates": [
+        {
+          "rule": "execution_status",
+          "passed": true,
+          "severity": "critical",
+          "detail": "status=completed (expected=completed)"
+        },
+        {
+          "rule": "place_coverage",
+          "passed": true,
+          "severity": "critical",
+          "detail": "scheduled=3/3, missing=0, duplicate=0"
+        },
+        {
+          "rule": "no_ordering_fallback",
+          "passed": true,
+          "severity": "critical",
+          "detail": "fallback_or_revision_failed=0"
+        },
+        {
+          "rule": "core_schedule_invariants",
+          "passed": true,
+          "severity": "critical",
+          "detail": "core_schedule_issues=0"
+        },
+        {
+          "rule": "meal_rules",
+          "passed": true,
+          "severity": "critical",
+          "detail": "meal_issues=0"
+        },
+        {
+          "rule": "hard_guide_constraints",
+          "passed": true,
+          "severity": "critical",
+          "detail": "satisfied=3/3"
+        },
+        {
+          "rule": "no_unverified_simulation",
+          "passed": true,
+          "severity": "critical",
+          "detail": "unresolved_activity=0"
+        }
+      ],
+      "hard_passed": true,
+      "score": 90.5,
+      "metrics": {
+        "status": "completed",
+        "trace_steps": 11,
+        "attempts": 1,
+        "revision_attempts": 1,
+        "optimization_applied": true,
+        "itinerary_items": 10,
+        "eligible_places": 3,
+        "scheduled_places": 3,
+        "missing_places": 0,
+        "duplicate_places": 0,
+        "high_issues": 0,
+        "medium_issues": 3,
+        "low_issues": 1,
+        "issue_types": {
+          "meal_gap": 1,
+          "unknown_hotel_cost": 1,
+          "unknown_ticket_cost": 1,
+          "unknown_transport_cost": 1
+        },
+        "hard_constraints_total": 3,
+        "hard_constraints_satisfied": 3,
+        "hard_constraint_pass_rate": 1.0,
+        "soft_constraints_total": 0,
+        "soft_constraints_satisfied": 0,
+        "route_count": 8,
+        "provisional_route_count": 0,
+        "provisional_route_ratio": 0.0,
+        "total_travel_minutes": 80,
+        "max_day_active_minutes": 200,
+        "llm_calls": 2,
+        "amap_calls": 67,
+        "ocr_calls": 1,
+        "errors_replayed": 0,
+        "input_tokens": 720,
+        "output_tokens": 165,
+        "total_tokens": 885,
+        "local_duration_ms": 129.4,
+        "route_stage_ms": 33.52,
+        "schedule_stage_ms": 2.74,
+        "audit_stage_ms": 4.0,
+        "normalized_itinerary": [
+          {
+            "day": 1,
+            "stops": [
+              {
+                "title": "从家出发",
+                "category": "home_anchor",
+                "time_of_day": "06:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "火车前往杭州",
+                "category": "intercity_transport",
+                "time_of_day": "07:30",
+                "day_offset": 0,
+                "duration_minutes": 120
+              },
+              {
+                "title": "抵达酒店",
+                "category": "hotel_arrival",
+                "time_of_day": "09:40",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "西湖风景名胜区",
+                "category": "attraction",
+                "time_of_day": "09:50",
+                "day_offset": 0,
+                "duration_minutes": 90
+              },
+              {
+                "title": "楼外楼(孤山路店)",
+                "category": "food",
+                "time_of_day": "11:30",
+                "day_offset": 0,
+                "duration_minutes": 60
+              },
+              {
+                "title": "返回酒店",
+                "category": "hotel_anchor",
+                "time_of_day": "12:40",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          },
+          {
+            "day": 2,
+            "stops": [
+              {
+                "title": "从酒店出发",
+                "category": "hotel_anchor",
+                "time_of_day": "08:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "灵隐寺",
+                "category": "attraction",
+                "time_of_day": "08:10",
+                "day_offset": 0,
+                "duration_minutes": 90
+              },
+              {
+                "title": "火车返回上海",
+                "category": "intercity_transport",
+                "time_of_day": "19:30",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "回到家",
+                "category": "home_anchor",
+                "time_of_day": "20:10",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "semantic": null,
+      "comparison": {
+        "case_id": "hangzhou_2d_ocr_image",
+        "verdict": "UNCHANGED",
+        "reasons": [
+          "Matches baseline"
+        ],
+        "deltas": {
+          "score_delta": 0.0,
+          "high_issues_delta": 0,
+          "medium_issues_delta": 0,
+          "hard_constraint_pass_rate_delta": 0.0,
+          "llm_calls_delta": 0,
+          "amap_calls_delta": 0,
+          "attempts_delta": 0,
+          "total_travel_minutes_delta": 0,
+          "issue_changes": {
+            "added": {},
+            "resolved": {}
+          },
+          "regressed_gates": [],
+          "fixed_gates": []
+        },
+        "itinerary_changed": false
+      }
+    },
+    {
+      "case_id": "hangzhou_2d_route_degradation",
+      "workflow": "planning",
+      "cut_point": {
+        "from_stage": "coordinator",
+        "to_stage": null
+      },
+      "status": "completed",
+      "error": null,
+      "hard_gates": [
+        {
+          "rule": "execution_status",
+          "passed": true,
+          "severity": "critical",
+          "detail": "status=completed (expected=completed)"
+        },
+        {
+          "rule": "place_coverage",
+          "passed": true,
+          "severity": "critical",
+          "detail": "scheduled=3/3, missing=0, duplicate=0"
+        },
+        {
+          "rule": "no_ordering_fallback",
+          "passed": true,
+          "severity": "critical",
+          "detail": "fallback_or_revision_failed=0"
+        },
+        {
+          "rule": "core_schedule_invariants",
+          "passed": true,
+          "severity": "critical",
+          "detail": "core_schedule_issues=0"
+        },
+        {
+          "rule": "meal_rules",
+          "passed": false,
+          "severity": "critical",
+          "detail": "meal_issues=1"
+        },
+        {
+          "rule": "hard_guide_constraints",
+          "passed": true,
+          "severity": "critical",
+          "detail": "satisfied=3/3"
+        },
+        {
+          "rule": "no_unverified_simulation",
+          "passed": true,
+          "severity": "critical",
+          "detail": "unresolved_activity=0"
+        }
+      ],
+      "hard_passed": false,
+      "score": 40.25,
+      "metrics": {
+        "status": "completed",
+        "trace_steps": 11,
+        "attempts": 1,
+        "revision_attempts": 1,
+        "optimization_applied": null,
+        "itinerary_items": 10,
+        "eligible_places": 3,
+        "scheduled_places": 3,
+        "missing_places": 0,
+        "duplicate_places": 0,
+        "high_issues": 2,
+        "medium_issues": 3,
+        "low_issues": 1,
+        "issue_types": {
+          "meal_gap": 1,
+          "meal_window": 1,
+          "route_estimate": 1,
+          "unknown_hotel_cost": 1,
+          "unknown_ticket_cost": 1,
+          "unknown_transport_cost": 1
+        },
+        "hard_constraints_total": 3,
+        "hard_constraints_satisfied": 3,
+        "hard_constraint_pass_rate": 1.0,
+        "soft_constraints_total": 0,
+        "soft_constraints_satisfied": 0,
+        "route_count": 8,
+        "provisional_route_count": 1,
+        "provisional_route_ratio": 0.125,
+        "total_travel_minutes": 100,
+        "max_day_active_minutes": 200,
+        "llm_calls": 2,
+        "amap_calls": 115,
+        "ocr_calls": 0,
+        "errors_replayed": 6,
+        "input_tokens": 720,
+        "output_tokens": 165,
+        "total_tokens": 885,
+        "local_duration_ms": 82.03,
+        "route_stage_ms": 18.47,
+        "schedule_stage_ms": 2.25,
+        "audit_stage_ms": 4.04,
+        "normalized_itinerary": [
+          {
+            "day": 1,
+            "stops": [
+              {
+                "title": "从家出发",
+                "category": "home_anchor",
+                "time_of_day": "06:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "火车前往杭州",
+                "category": "intercity_transport",
+                "time_of_day": "07:30",
+                "day_offset": 0,
+                "duration_minutes": 120
+              },
+              {
+                "title": "抵达酒店",
+                "category": "hotel_arrival",
+                "time_of_day": "10:30",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "西湖风景名胜区",
+                "category": "attraction",
+                "time_of_day": "11:00",
+                "day_offset": 0,
+                "duration_minutes": 90
+              },
+              {
+                "title": "楼外楼(孤山路店)",
+                "category": "food",
+                "time_of_day": "12:40",
+                "day_offset": 0,
+                "duration_minutes": 60
+              },
+              {
+                "title": "返回酒店",
+                "category": "hotel_anchor",
+                "time_of_day": "20:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          },
+          {
+            "day": 2,
+            "stops": [
+              {
+                "title": "从酒店出发",
+                "category": "hotel_anchor",
+                "time_of_day": "08:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "灵隐寺",
+                "category": "attraction",
+                "time_of_day": "09:30",
+                "day_offset": 0,
+                "duration_minutes": 90
+              },
+              {
+                "title": "火车返回上海",
+                "category": "intercity_transport",
+                "time_of_day": "19:30",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "回到家",
+                "category": "home_anchor",
+                "time_of_day": "21:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "semantic": null,
+      "comparison": {
+        "case_id": "hangzhou_2d_route_degradation",
+        "verdict": "UNCHANGED",
+        "reasons": [
+          "Matches baseline"
+        ],
+        "deltas": {
+          "score_delta": 0.0,
+          "high_issues_delta": 0,
+          "medium_issues_delta": 0,
+          "hard_constraint_pass_rate_delta": 0.0,
+          "llm_calls_delta": 0,
+          "amap_calls_delta": 0,
+          "attempts_delta": 0,
+          "total_travel_minutes_delta": 0,
+          "issue_changes": {
+            "added": {},
+            "resolved": {}
+          },
+          "regressed_gates": [],
+          "fixed_gates": []
+        },
+        "itinerary_changed": false
+      }
+    },
+    {
+      "case_id": "review_clarification_multiturn",
+      "workflow": "review",
+      "cut_point": {
+        "mode": "full_turn"
+      },
+      "status": "completed",
+      "error": null,
+      "hard_gates": [
+        {
+          "rule": "execution_completed",
+          "passed": true,
+          "severity": "critical",
+          "detail": "status=completed"
+        },
+        {
+          "rule": "public_blocks_valid",
+          "passed": true,
+          "severity": "critical",
+          "detail": "blocks_valid=True"
+        },
+        {
+          "rule": "evidence_grounded",
+          "passed": true,
+          "severity": "critical",
+          "detail": "all delivered candidates grounded with valid ledger refs"
+        },
+        {
+          "rule": "no_new_high_audit_blockers",
+          "passed": true,
+          "severity": "critical",
+          "detail": "new_high_blockers=0"
+        },
+        {
+          "rule": "expected_turn_status",
+          "passed": true,
+          "severity": "critical",
+          "detail": "final_turn_status=done (expected=done)"
+        },
+        {
+          "rule": "expected_commits",
+          "passed": true,
+          "severity": "critical",
+          "detail": "commits=1 (min=1)"
+        },
+        {
+          "rule": "required_block_kinds",
+          "passed": true,
+          "severity": "critical",
+          "detail": "seen=['commit', 'question'], required=['commit', 'question']"
+        }
+      ],
+      "hard_passed": true,
+      "score": 90.5,
+      "metrics": {
+        "status": "completed",
+        "turn_count": 2,
+        "final_turn_status": "done",
+        "final_turn_error": null,
+        "blocks_valid": true,
+        "commits_count": 1,
+        "commit_acceptance_rate": 1.0,
+        "rounds": 5,
+        "model_requests": 5,
+        "tool_calls": 1,
+        "map_requests": 0,
+        "high_issues": 0,
+        "medium_issues": 3,
+        "low_issues": 1,
+        "issue_types": {
+          "meal_gap": 1,
+          "route_estimate": 1,
+          "unknown_ticket_cost": 1,
+          "unknown_transport_cost": 1
+        },
+        "llm_calls": 4,
+        "amap_calls": 0,
+        "errors_replayed": 0,
+        "input_tokens": 1070,
+        "output_tokens": 200,
+        "total_tokens": 1270,
+        "local_duration_ms": 536.97,
+        "normalized_turns": [
+          {
+            "turn": 1,
+            "rejected": false,
+            "status": "waiting_user",
+            "error": null,
+            "block_kinds": [
+              "question"
+            ]
+          },
+          {
+            "turn": 2,
+            "rejected": false,
+            "status": "done",
+            "error": null,
+            "block_kinds": [
+              "commit"
+            ]
+          }
+        ],
+        "normalized_itinerary": [
+          {
+            "day": 1,
+            "stops": [
+              {
+                "title": "出发",
+                "category": "home_anchor",
+                "time_of_day": "09:45",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "武林广场",
+                "category": "attraction",
+                "time_of_day": "10:00",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "杭州大厦",
+                "category": "attraction",
+                "time_of_day": "11:00",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "返程",
+                "category": "home_anchor",
+                "time_of_day": "12:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "semantic": null,
+      "comparison": {
+        "case_id": "review_clarification_multiturn",
+        "verdict": "UNCHANGED",
+        "reasons": [
+          "Matches baseline"
+        ],
+        "deltas": {
+          "score_delta": 0.0,
+          "high_issues_delta": 0,
+          "medium_issues_delta": 0,
+          "hard_constraint_pass_rate_delta": 0.0,
+          "llm_calls_delta": 0,
+          "amap_calls_delta": 0,
+          "attempts_delta": 0,
+          "total_travel_minutes_delta": 0,
+          "issue_changes": {
+            "added": {},
+            "resolved": {}
+          },
+          "regressed_gates": [],
+          "fixed_gates": []
+        },
+        "itinerary_changed": false
+      }
+    },
+    {
+      "case_id": "review_search_and_add_place",
+      "workflow": "review",
+      "cut_point": {
+        "mode": "full_turn"
+      },
+      "status": "completed",
+      "error": null,
+      "hard_gates": [
+        {
+          "rule": "execution_completed",
+          "passed": true,
+          "severity": "critical",
+          "detail": "status=completed"
+        },
+        {
+          "rule": "public_blocks_valid",
+          "passed": true,
+          "severity": "critical",
+          "detail": "blocks_valid=True"
+        },
+        {
+          "rule": "evidence_grounded",
+          "passed": true,
+          "severity": "critical",
+          "detail": "all delivered candidates grounded with valid ledger refs"
+        },
+        {
+          "rule": "no_new_high_audit_blockers",
+          "passed": true,
+          "severity": "critical",
+          "detail": "new_high_blockers=0"
+        },
+        {
+          "rule": "expected_turn_status",
+          "passed": true,
+          "severity": "critical",
+          "detail": "final_turn_status=done (expected=done)"
+        },
+        {
+          "rule": "expected_commits",
+          "passed": true,
+          "severity": "critical",
+          "detail": "commits=1 (min=1)"
+        },
+        {
+          "rule": "required_block_kinds",
+          "passed": true,
+          "severity": "critical",
+          "detail": "seen=['candidates', 'commit'], required=['candidates', 'commit']"
+        }
+      ],
+      "hard_passed": true,
+      "score": 93.5,
+      "metrics": {
+        "status": "completed",
+        "turn_count": 1,
+        "final_turn_status": "done",
+        "final_turn_error": null,
+        "blocks_valid": true,
+        "commits_count": 1,
+        "commit_acceptance_rate": 1.0,
+        "rounds": 4,
+        "model_requests": 4,
+        "tool_calls": 2,
+        "map_requests": 22,
+        "high_issues": 0,
+        "medium_issues": 2,
+        "low_issues": 1,
+        "issue_types": {
+          "meal_gap": 1,
+          "unknown_ticket_cost": 1,
+          "unknown_transport_cost": 1
+        },
+        "llm_calls": 4,
+        "amap_calls": 22,
+        "errors_replayed": 0,
+        "input_tokens": 1440,
+        "output_tokens": 250,
+        "total_tokens": 1690,
+        "local_duration_ms": 526.88,
+        "normalized_turns": [
+          {
+            "turn": 1,
+            "rejected": false,
+            "status": "done",
+            "error": null,
+            "block_kinds": [
+              "candidates",
+              "commit"
+            ]
+          }
+        ],
+        "normalized_itinerary": [
+          {
+            "day": 1,
+            "stops": [
+              {
+                "title": "出发",
+                "category": "home_anchor",
+                "time_of_day": "09:45",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "武林广场",
+                "category": "attraction",
+                "time_of_day": "09:49",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "浙江省科技馆",
+                "category": "attraction",
+                "time_of_day": "10:23",
+                "day_offset": 0,
+                "duration_minutes": 60
+              },
+              {
+                "title": "杭州大厦",
+                "category": "attraction",
+                "time_of_day": "11:27",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "返程",
+                "category": "home_anchor",
+                "time_of_day": "12:01",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "semantic": null,
+      "comparison": {
+        "case_id": "review_search_and_add_place",
+        "verdict": "UNCHANGED",
+        "reasons": [
+          "Matches baseline"
+        ],
+        "deltas": {
+          "score_delta": 0.0,
+          "high_issues_delta": 0,
+          "medium_issues_delta": 0,
+          "hard_constraint_pass_rate_delta": 0.0,
+          "llm_calls_delta": 0,
+          "amap_calls_delta": -20,
+          "attempts_delta": 0,
+          "total_travel_minutes_delta": 0,
+          "issue_changes": {
+            "added": {},
+            "resolved": {}
+          },
+          "regressed_gates": [],
+          "fixed_gates": []
+        },
+        "itinerary_changed": false
+      }
+    },
+    {
+      "case_id": "review_stale_version_rejected",
+      "workflow": "review",
+      "cut_point": {
+        "mode": "full_turn"
+      },
+      "status": "completed",
+      "error": null,
+      "hard_gates": [
+        {
+          "rule": "execution_completed",
+          "passed": true,
+          "severity": "critical",
+          "detail": "status=completed"
+        },
+        {
+          "rule": "public_blocks_valid",
+          "passed": true,
+          "severity": "critical",
+          "detail": "blocks_valid=True"
+        },
+        {
+          "rule": "evidence_grounded",
+          "passed": true,
+          "severity": "critical",
+          "detail": "all delivered candidates grounded with valid ledger refs"
+        },
+        {
+          "rule": "no_new_high_audit_blockers",
+          "passed": true,
+          "severity": "critical",
+          "detail": "new_high_blockers=0"
+        },
+        {
+          "rule": "expected_rejection",
+          "passed": true,
+          "severity": "critical",
+          "detail": "rejected=True (expected=True)"
+        },
+        {
+          "rule": "expected_error_code",
+          "passed": true,
+          "severity": "critical",
+          "detail": "error=STALE_PLAN_VERSION (expected=STALE_PLAN_VERSION)"
+        }
+      ],
+      "hard_passed": true,
+      "score": 90.5,
+      "metrics": {
+        "status": "completed",
+        "turn_count": 1,
+        "final_turn_status": null,
+        "final_turn_error": "STALE_PLAN_VERSION",
+        "blocks_valid": true,
+        "commits_count": 0,
+        "commit_acceptance_rate": 1.0,
+        "rounds": 0,
+        "model_requests": 0,
+        "tool_calls": 0,
+        "map_requests": 0,
+        "high_issues": 0,
+        "medium_issues": 3,
+        "low_issues": 1,
+        "issue_types": {
+          "meal_gap": 1,
+          "route_estimate": 1,
+          "unknown_ticket_cost": 1,
+          "unknown_transport_cost": 1
+        },
+        "llm_calls": 0,
+        "amap_calls": 0,
+        "errors_replayed": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "local_duration_ms": 86.87,
+        "normalized_turns": [
+          {
+            "turn": 1,
+            "rejected": true,
+            "status": null,
+            "error": "STALE_PLAN_VERSION",
+            "block_kinds": []
+          }
+        ],
+        "normalized_itinerary": [
+          {
+            "day": 1,
+            "stops": [
+              {
+                "title": "出发",
+                "category": "home_anchor",
+                "time_of_day": "09:45",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "武林广场",
+                "category": "attraction",
+                "time_of_day": "10:00",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "杭州大厦",
+                "category": "attraction",
+                "time_of_day": "11:00",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "返程",
+                "category": "home_anchor",
+                "time_of_day": "12:00",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "semantic": null,
+      "comparison": {
+        "case_id": "review_stale_version_rejected",
+        "verdict": "UNCHANGED",
+        "reasons": [
+          "Matches baseline"
+        ],
+        "deltas": {
+          "score_delta": 0.0,
+          "high_issues_delta": 0,
+          "medium_issues_delta": 0,
+          "hard_constraint_pass_rate_delta": 0.0,
+          "llm_calls_delta": 0,
+          "amap_calls_delta": 0,
+          "attempts_delta": 0,
+          "total_travel_minutes_delta": 0,
+          "issue_changes": {
+            "added": {},
+            "resolved": {}
+          },
+          "regressed_gates": [],
+          "fixed_gates": []
+        },
+        "itinerary_changed": false
+      }
+    },
+    {
+      "case_id": "review_update_budget_and_duration",
+      "workflow": "review",
+      "cut_point": {
+        "mode": "full_turn"
+      },
+      "status": "completed",
+      "error": null,
+      "hard_gates": [
+        {
+          "rule": "execution_completed",
+          "passed": true,
+          "severity": "critical",
+          "detail": "status=completed"
+        },
+        {
+          "rule": "public_blocks_valid",
+          "passed": true,
+          "severity": "critical",
+          "detail": "blocks_valid=True"
+        },
+        {
+          "rule": "evidence_grounded",
+          "passed": true,
+          "severity": "critical",
+          "detail": "all delivered candidates grounded with valid ledger refs"
+        },
+        {
+          "rule": "no_new_high_audit_blockers",
+          "passed": true,
+          "severity": "critical",
+          "detail": "new_high_blockers=0"
+        },
+        {
+          "rule": "expected_turn_status",
+          "passed": true,
+          "severity": "critical",
+          "detail": "final_turn_status=done (expected=done)"
+        },
+        {
+          "rule": "expected_commits",
+          "passed": true,
+          "severity": "critical",
+          "detail": "commits=1 (min=1)"
+        },
+        {
+          "rule": "required_block_kinds",
+          "passed": true,
+          "severity": "critical",
+          "detail": "seen=['commit'], required=['commit']"
+        }
+      ],
+      "hard_passed": true,
+      "score": 90.5,
+      "metrics": {
+        "status": "completed",
+        "turn_count": 1,
+        "final_turn_status": "done",
+        "final_turn_error": null,
+        "blocks_valid": true,
+        "commits_count": 1,
+        "commit_acceptance_rate": 1.0,
+        "rounds": 3,
+        "model_requests": 3,
+        "tool_calls": 1,
+        "map_requests": 9,
+        "high_issues": 0,
+        "medium_issues": 3,
+        "low_issues": 1,
+        "issue_types": {
+          "meal_gap": 1,
+          "route_estimate": 1,
+          "unknown_ticket_cost": 1,
+          "unknown_transport_cost": 1
+        },
+        "llm_calls": 3,
+        "amap_calls": 0,
+        "errors_replayed": 0,
+        "input_tokens": 960,
+        "output_tokens": 183,
+        "total_tokens": 1143,
+        "local_duration_ms": 2354.65,
+        "normalized_turns": [
+          {
+            "turn": 1,
+            "rejected": false,
+            "status": "done",
+            "error": null,
+            "block_kinds": [
+              "commit"
+            ]
+          }
+        ],
+        "normalized_itinerary": [
+          {
+            "day": 1,
+            "stops": [
+              {
+                "title": "出发",
+                "category": "home_anchor",
+                "time_of_day": "09:45",
+                "day_offset": 0,
+                "duration_minutes": 0
+              },
+              {
+                "title": "武林广场",
+                "category": "attraction",
+                "time_of_day": "10:15",
+                "day_offset": 0,
+                "duration_minutes": 90
+              },
+              {
+                "title": "杭州大厦",
+                "category": "attraction",
+                "time_of_day": "12:15",
+                "day_offset": 0,
+                "duration_minutes": 30
+              },
+              {
+                "title": "返程",
+                "category": "home_anchor",
+                "time_of_day": "13:15",
+                "day_offset": 0,
+                "duration_minutes": 0
+              }
+            ]
+          }
+        ]
+      },
+      "semantic": null,
+      "comparison": {
+        "case_id": "review_update_budget_and_duration",
+        "verdict": "UNCHANGED",
+        "reasons": [
+          "Matches baseline"
+        ],
+        "deltas": {
+          "score_delta": 0.0,
+          "high_issues_delta": 0,
+          "medium_issues_delta": 0,
+          "hard_constraint_pass_rate_delta": 0.0,
+          "llm_calls_delta": 0,
+          "amap_calls_delta": 0,
+          "attempts_delta": 0,
+          "total_travel_minutes_delta": 0,
+          "issue_changes": {
+            "added": {},
+            "resolved": {}
+          },
+          "regressed_gates": [],
+          "fixed_gates": []
+        },
+        "itinerary_changed": false
+      }
+    }
+  ]
+}
