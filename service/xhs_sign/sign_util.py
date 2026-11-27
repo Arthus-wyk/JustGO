@@ -5,16 +5,25 @@
 """
 
 import json
+import logging
 import math
-import random
 import os
+import random
+import re
+import threading
 import execjs
 from execjs._misc import encode_unicode_codepoints
+
 os.environ['PYTHONIOENCODING'] = 'utf-8'
 os.environ['LANG'] = 'zh_CN.UTF-8'
 
-# ---------- JS 运行时初始化 ----------
+logger = logging.getLogger(__name__)
+
+# ---------- JS 运行时惰性初始化 ----------
 _SIGN_DIR = os.path.dirname(os.path.abspath(__file__))
+_ENGINE_LOCK = threading.Lock()
+_xs_js = None
+_xray_js = None
 
 
 def _compile_js(js_code: str):
@@ -24,27 +33,36 @@ def _compile_js(js_code: str):
     """
     return execjs.compile(encode_unicode_codepoints(js_code))
 
-# 加载核心签名 JS（生成 x-s / x-t / x-s-common）
-_xs_js_path = os.path.join(_SIGN_DIR, "xhs_xs_xsc_56.js")
-with open(_xs_js_path, "r", encoding="utf-8") as f:
-    _xs_js = _compile_js(f.read())
 
-# 加载 xray traceid JS
-_xray_js_path = os.path.join(_SIGN_DIR, "xhs_xray.js")
-with open(_xray_js_path, "r", encoding="utf-8") as f:
-    _xray_js_code = f.read()
+def _ensure_js_engines():
+    """首次签名时加载并编译本地 JS 签名引擎，避免导入阶段启动 Node.js 子进程。"""
+    global _xs_js, _xray_js
+    if _xs_js is not None and _xray_js is not None:
+        return _xs_js, _xray_js
 
-# 动态替换JS中的相对路径require为绝对路径，防止execjs从stdin执行时找不到包
-import re
-_pack1_path = os.path.join(_SIGN_DIR, "xhs_xray_pack1.js").replace('\\', '/')
-_pack2_path = os.path.join(_SIGN_DIR, "xhs_xray_pack2.js").replace('\\', '/')
-_xray_js_code = re.sub(r"require\(['\"].*?xhs_xray_pack[12]\.js['\"]\)", 
-                       lambda m: f"require('{_pack1_path}')" if "pack1" in m.group(0) else f"require('{_pack2_path}')", 
-                       _xray_js_code)
+    with _ENGINE_LOCK:
+        if _xs_js is None:
+            xs_js_path = os.path.join(_SIGN_DIR, "xhs_xs_xsc_56.js")
+            with open(xs_js_path, "r", encoding="utf-8") as f:
+                _xs_js = _compile_js(f.read())
 
-_xray_js = _compile_js(_xray_js_code)
+        if _xray_js is None:
+            xray_js_path = os.path.join(_SIGN_DIR, "xhs_xray.js")
+            with open(xray_js_path, "r", encoding="utf-8") as f:
+                xray_js_code = f.read()
 
-print("[XHS_SIGN] signature JS engine loaded")
+            # 动态替换 JS 中的相对路径 require 为绝对路径，防止 execjs 从 stdin 执行时找不到包
+            pack1_path = os.path.join(_SIGN_DIR, "xhs_xray_pack1.js").replace('\\', '/')
+            pack2_path = os.path.join(_SIGN_DIR, "xhs_xray_pack2.js").replace('\\', '/')
+            xray_js_code = re.sub(
+                r"require\(['\"].*?xhs_xray_pack[12]\.js['\"]\)",
+                lambda m: f"require('{pack1_path}')" if "pack1" in m.group(0) else f"require('{pack2_path}')",
+                xray_js_code,
+            )
+            _xray_js = _compile_js(xray_js_code)
+
+        logger.debug("[XHS_SIGN] signature JS engine loaded")
+        return _xs_js, _xray_js
 
 
 # ---------- Cookie 工具 ----------
@@ -68,12 +86,14 @@ def generate_x_b3_traceid(length: int = 16) -> str:
 
 def generate_xray_traceid() -> str:
     """生成 x-xray-traceid"""
-    return _xray_js.call("traceId")
+    _, xray_js = _ensure_js_engines()
+    return xray_js.call("traceId")
 
 
 def generate_xs_xs_common(a1: str, api: str, data="", method="POST"):
     """调用签名 JS 生成 x-s, x-t, x-s-common"""
-    ret = _xs_js.call("get_request_headers_params", api, data, a1, method)
+    xs_js, _ = _ensure_js_engines()
+    ret = xs_js.call("get_request_headers_params", api, data, a1, method)
     return ret["xs"], ret["xt"], ret["xs_common"]
 
 

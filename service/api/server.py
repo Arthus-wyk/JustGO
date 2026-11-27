@@ -103,6 +103,7 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
 
     app = FastAPI(title="Travel Planner API", version="0.1", lifespan=lifespan)
     from service.api.request_logging import RequestLoggingMiddleware
+    from service.api.xiaohongshu import router as xiaohongshu_router
     review = ReviewWorkflow(lambda: ModelAdapter(create_model_client(), model), get_plan) if review_enabled else None
 
     @app.middleware("http")
@@ -600,6 +601,7 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
                     return {"success": True, "event": event, "request": paired_request}
         raise HTTPException(status_code=404, detail="Event log not found.")
 
+    app.include_router(xiaohongshu_router)
     app.add_middleware(RequestLoggingMiddleware)
     return app
 
