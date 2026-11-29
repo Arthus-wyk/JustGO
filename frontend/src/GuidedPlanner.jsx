@@ -1,16 +1,13 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { ArrowLeft, CalendarDays, Printer, Users, WalletCards } from "lucide-react";
+import { ArrowLeft, CalendarDays, Users, WalletCards } from "lucide-react";
 import "./guided-planner.css";
 import GuideGeneration from "./GuideGeneration";
 import { refreshAfterCommit } from "./api";
-import { transportIssues, validMoney } from "./planningValidation";
+import { transportIssues } from "./planningValidation";
 import { BusyStatus, IssueList, LoadError, useUnsavedChanges } from "./planningUi";
-import { transportLabels, categoryLabels, isMovableStop } from "./planningLabels";
-import { orderedSheetStops, routeInstructions, sheetRouteModes, sheetStopTime } from "./sheetRoutes";
-import SheetDayMap from "./SheetDayMap";
-import RoadbookOverview from "./RoadbookOverview";
-import PlacePhoto from "./PlacePhoto";
+import { transportLabels } from "./planningLabels";
+import RoadbookScrolly from "./RoadbookScrolly";
 
 const encode = (value) => encodeURIComponent(value);
 
@@ -848,138 +845,20 @@ export function ActivityDetailsEditor({ item, onEdit, busy, live = false, draft 
   );
 }
 
-function SheetLeg({ route, from, to }) {
-  if (!route) return <p className="guided-note sheet-leg">这段路线待核对。</p>;
-  if (route.source === "same_place") return <p className="guided-note sheet-leg">同一地点，继续下一项安排。</p>;
-  if (route.source === "lodging_pending") return <p className="guided-note sheet-leg">住宿确定后可核对这段路线。</p>;
-
-  const steps = routeInstructions(route);
-  const estimated = route.source === "provisional_estimate";
-  const distance = route.distance_meters;
-  return (
-    <div className="sheet-leg">
-      <p className="sheet-leg-heading">
-        <strong>{sheetRouteModes[route.travel_mode] || "前往下一站"}</strong>
-        {route.station_transfer && <span>车站 / 机场接驳</span>}
-        {route.duration_minutes > 0 && <span>约 {route.duration_minutes} 分钟</span>}
-        {distance > 0 && !estimated && (
-          <span>{distance < 1000 ? `${distance} 米` : `${(distance / 1000).toFixed(1)} 公里`}</span>
-        )}
-        {estimated && <span className="sheet-leg-estimate">临时估算</span>}
-      </p>
-      <p className="guided-note">
-        {route.origin || from.arrival_location || from.location} → {route.destination || to.location}
-      </p>
-      {steps.length > 0 ? (
-        <ol className="sheet-directions">
-          {steps.map((step, index) => (
-            <li key={index}>{step}</li>
-          ))}
-        </ol>
-      ) : (
-        <p className="guided-note">{estimated ? "出发前请核对实时路线。" : "暂无逐步指引，出发前请查导航。"}</p>
-      )}
-    </div>
-  );
-}
-
-function SheetDay({ api, planId, title, day, items, routes, date, active }) {
-  const stops = orderedSheetStops(items, routes);
-  const stopId = (index) => `sheet-day-${day}-stop-${index + 1}`;
-  function openStation(number) {
-    const details = document.getElementById(stopId(number - 1));
-    if (details) {
-      details.open = true;
-      details.querySelector("summary").focus();
-    }
-  }
-  return (
-    <section className="guided-day-panel sheet-day" id={`sheet-day-${day}`} data-active={active}>
-      <h3>
-        第 {day} 天 <small>{date}</small>
-      </h3>
-      {!stops.length ? (
-        <p className="guided-note">当天暂无行程安排。</p>
-      ) : (
-        <>
-          {active && (
-            <SheetDayMap api={api} planId={planId} day={day} date={date} title={title} stops={stops} onStation={openStation} />
-          )}
-          <ol className="sheet-route-timeline" aria-label={`第 ${day} 天行程与交通`}>
-            {stops.map(({ item, route }, index) => {
-              const next = stops[index + 1]?.item;
-              const place = item.arrival_location ? `${item.location} → ${item.arrival_location}` : item.location;
-              return (
-                <li key={item.item_id} className="sheet-route-stop">
-                  <details id={stopId(index)}>
-                    <summary className="sheet-stop-heading">
-                      <span className="sheet-stop-label">
-                        <span className="sheet-stop-number" aria-hidden="true">
-                          {index + 1}
-                        </span>
-                        <time>{sheetStopTime(item)}</time>
-                        <strong>
-                          {item.title}
-                          {item.hotel_name && ` · ${item.hotel_name}`}
-                        </strong>
-                      </span>
-                      <PlacePhoto item={item} />
-                    </summary>
-                    <div className="sheet-stop-detail">
-                      {place && <p className="guided-note">{place}</p>}
-                      {item.arrival_location && !item.station_confirmed && (
-                        <p className="guided-note">具体上下车地点待核对。</p>
-                      )}
-                      {isMovableStop(item) && (
-                        <p className="guided-item-meta">
-                          约 {item.duration_minutes || 90} 分钟 · {categoryLabels[item.category]}
-                          {item.category === "attraction"
-                            ? ` · 门票${item.ticket_required == null ? "待确认" : item.ticket_required ? "需要" : "无需"}`
-                            : item.category === "food" && item.place?.cost_per_person != null
-                              ? ` · 地图人均 ¥${item.place.cost_per_person}`
-                              : ` · 费用${item.estimated_cost > 0 ? ` ¥${item.estimated_cost}` : "待定"}`}
-                          {item.category === "attraction" &&
-                            item.ticket_required &&
-                            ` · 门票费用${item.estimated_cost > 0 ? ` ¥${item.estimated_cost}` : "待定"}`}
-                        </p>
-                      )}
-                      {item.visit_tips && <p className="guided-item-tips">注意：{item.visit_tips}</p>}
-                      {item.reason && <p className="guided-item-tips">安排理由：{item.reason}</p>}
-                      {next && <SheetLeg route={route} from={item} to={next} />}
-                    </div>
-                  </details>
-                </li>
-              );
-            })}
-          </ol>
-        </>
-      )}
-    </section>
-  );
-}
-
-export function SheetPage({ api }) {
+export function SheetPage({ api, immersive = false, onToggleImmersive }) {
   const { planId } = useParams();
   const [sheet, setSheet] = useState(null);
   const [summaries, setSummaries] = useState({});
   const [summaryState, setSummaryState] = useState("loading");
   const [summaryRetry, setSummaryRetry] = useState(0);
-  const [selectedDay, setSelectedDay] = useState(null);
-  const [prices, setPrices] = useState({});
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
-  const [uncertain, setUncertain] = useState(false);
-  const purchaseLock = useRef(false);
-  const load = () => api(`/api/plans/${encode(planId)}/sheet`).then(({ sheet: nextSheet }) => setSheet(nextSheet));
 
   // 先秒开行程单和地图，不等待每日概述生成完成。
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     setSheet(null);
-    setSelectedDay(null);
-    setPrices({});
     setError("");
 
     api(`/api/plans/${encode(planId)}/sheet`, { signal })
@@ -1012,35 +891,6 @@ export function SheetPage({ api }) {
     return () => controller.abort();
   }, [api, planId, sheet, summaryRetry]);
 
-  async function buy(item) {
-    const price = prices[item.reference_id] ?? item.actual_total;
-    if (purchaseLock.current || uncertain) return;
-    if (!validMoney(price)) {
-      setError("实际购买价格须为非负金额，最多两位小数；免费请填写 0。");
-      return;
-    }
-    purchaseLock.current = true;
-    setBusy(true);
-    setError("");
-    try {
-      await api(`/api/plans/${encode(planId)}/purchases`, {
-        method: "POST",
-        body: JSON.stringify({ reference_id: item.reference_id, actual_total: Number(price) }),
-      });
-      try {
-        await load();
-      } catch {
-        setError("购买金额已保存，但行程单刷新失败，请刷新页面核对。");
-      }
-    } catch (cause) {
-      setError(cause.message);
-      setUncertain(Boolean(cause.uncertain));
-    } finally {
-      purchaseLock.current = false;
-      setBusy(false);
-    }
-  }
-
   if (!sheet) {
     return (
       <div className="guided-page">
@@ -1049,168 +899,18 @@ export function SheetPage({ api }) {
     );
   }
 
-  const activeDay = sheet.days.some(({ day }) => day === selectedDay) ? selectedDay : null;
-
   return (
-    <div className="guided-page guided-sheet">
-      <header className="guided-header">
-        <Link to={`/plans/${encode(planId)}/review`}>← 返回审阅路线</Link>
-        <span className="editorial-kicker">ROADBOOK · 专属路书</span>
-        <div className="sheet-header-row">
-          <div>
-            <h1>{sheet.title} · 路书</h1>
-            <p className="guided-head-meta">
-              <span>
-                <CalendarDays size={13} aria-hidden="true" />
-                {sheet.dates.join(" 至 ")}
-              </span>
-              <span>
-                <Users size={13} aria-hidden="true" />
-                {sheet.travelers} 人
-              </span>
-            </p>
-          </div>
-          <button type="button" className="secondary-button" onClick={() => window.print()}>
-            <Printer size={15} aria-hidden="true" /> 打印 / 保存为 PDF
-          </button>
-        </div>
-      </header>
-
-      {error && <LoadError error={error} onRetry={() => setRevision((x) => x + 1)} />}
-      {uncertain && (
-        <button
-          onClick={() => {
-            setUncertain(false);
-            setRevision((x) => x + 1);
-          }}
-        >
-          刷新购买记录并核实
-        </button>
-      )}
-
-      <section className="guided-card sheet-itinerary">
-        <h2>{activeDay ? "分天预览" : "旅程总览"}</h2>
-        {sheet.days.length > 0 && (
-          <nav className="review-day-nav sheet-day-nav" aria-label="选择行程日期">
-            <button type="button" aria-pressed={!activeDay} onClick={() => setSelectedDay(null)}>
-              总览
-            </button>
-            {sheet.days.map(({ day }) => (
-              <button
-                key={day}
-                type="button"
-                aria-pressed={day === activeDay}
-                aria-controls={`sheet-day-${day}`}
-                onClick={() => setSelectedDay(day)}
-              >
-                第 {day} 天
-              </button>
-            ))}
-          </nav>
-        )}
-        {!activeDay && (
-          <RoadbookOverview
-            api={api}
-            planId={planId}
-            sheet={sheet}
-            summaries={summaries}
-            summaryState={summaryState}
-            onRetrySummary={() => setSummaryRetry((x) => x + 1)}
-            onDay={setSelectedDay}
-          />
-        )}
-        <div className="guided-days">
-          {sheet.days.map(({ day, items }) => (
-            <SheetDay
-              key={day}
-              api={api}
-              planId={planId}
-              title={sheet.title}
-              day={day}
-              items={items}
-              active={day === activeDay}
-              routes={sheet.routes || []}
-              date={returnDate(sheet.dates[0], day)}
-            />
-          ))}
-        </div>
-      </section>
-
-      <section className="guided-card">
-        <h2>交通与住宿</h2>
-        <p>
-          去程：{transportLabels[sheet.transport.outbound.kind] || sheet.transport.outbound.kind}{" "}
-          {sheet.transport.outbound.date} {sheet.transport.outbound.depart_time} 至 {sheet.transport.outbound.arrive_time}
-        </p>
-        <p>
-          返程：{transportLabels[sheet.transport.return.kind] || sheet.transport.return.kind}{" "}
-          {sheet.transport.return.date} {sheet.transport.return.depart_time} 至 {sheet.transport.return.arrive_time}
-        </p>
-        {(sheet.hotels ?? (sheet.hotel ? [sheet.hotel] : [])).map((hotel) => (
-          <p key={hotel.id}>
-            酒店：{hotel.name} {hotel.location}
-            {hotel.nights > 0 && ` · ${hotel.nights} 晚`}
-          </p>
-        ))}
-        {!sheet.hotel && !sheet.hotels?.length && <p>一日行程，无住宿</p>}
-        <p className="guided-note">未知价格不计入合计；已购项目按记录的实际支付价格计算。</p>
-      </section>
-
-      <section className="guided-card">
-        <h2>购买记录与预算</h2>
-        <p className="sheet-budget-summary">
-          <span>
-            已付 ¥<data value={sheet.budget.paid_total}>{sheet.budget.paid_total}</data>
-          </span>
-          <span>
-            已知费用合计 ¥<data value={sheet.budget.estimated_total}>{sheet.budget.estimated_total}</data>
-          </span>
-          {Number(sheet.budget_limit) > 0 ? (
-            <span>
-              扣除已知费用后 ¥<data value={sheet.budget.remaining}>{sheet.budget.remaining}</data>
-            </span>
-          ) : (
-            <span>总预算待定</span>
-          )}
-        </p>
-        <div className="guided-options">
-          {sheet.budget.items.map((item) => (
-            <div className="guided-option" key={item.reference_id}>
-              <span>
-                <strong>{item.label}</strong>
-                <small>
-                  {item.category} · {item.cost_unknown ? "费用未知" : `已知费用 ¥${item.estimate}`}
-                </small>
-              </span>
-              {item.bookable === false ? (
-                <small>{item.retained_expense ? "已保留的历史支出（只读）" : "来自地图路线或用户记录"}</small>
-              ) : (
-                <div className="guided-purchase">
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    aria-label={`${item.label}实际购买价格`}
-                    value={prices[item.reference_id] ?? (item.purchased ? item.actual_total : "")}
-                    onChange={(e) => setPrices((current) => ({ ...current, [item.reference_id]: e.target.value }))}
-                    placeholder="实际总价"
-                  />
-                  <button
-                    disabled={
-                      busy ||
-                      uncertain ||
-                      !validMoney(prices[item.reference_id] ?? (item.purchased ? item.actual_total : ""))
-                    }
-                    onClick={() => buy(item)}
-                  >
-                    {item.purchased ? "更新已购价格" : "标记已购买"}
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      </section>
-    </div>
+    <RoadbookScrolly
+      api={api}
+      planId={planId}
+      sheet={sheet}
+      summaries={summaries}
+      summaryState={summaryState}
+      onRetrySummary={() => setSummaryRetry((x) => x + 1)}
+      error={error}
+      onRetryLoad={() => setRevision((x) => x + 1)}
+      immersive={immersive}
+      onToggleImmersive={onToggleImmersive}
+    />
   );
 }

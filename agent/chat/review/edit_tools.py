@@ -242,7 +242,7 @@ def compile_review_operations(
 ) -> tuple[str, dict]:
     if request.plan_version != ledger.scope.plan_version:
         raise PlanConflict("行程已更新，请重新读取后再修改。")
-    if plan.get("planning", {}).get("stage") != "review":
+    if plan.get("planning", {}).get("stage") not in {"review", "confirmed"}:
         raise ValueError("当前行程不在审核阶段，无法修改。")
 
     items = {item["item_id"]: item for item in plan.get("itinerary", ())}
@@ -406,7 +406,7 @@ async def _commit_and_refresh(runtime: "ReviewRuntime", prepared: PreparedReview
 async def apply_review_changes(runtime: "ReviewRuntime", arguments: dict, context: ToolContext) -> dict | ToolResult:
     """校验并直接提交；只有事务成功后才刷新请求与会话状态。"""
     runtime.authorize(arguments, context)
-    if runtime.plan.get("planning", {}).get("stage") != "review":
+    if runtime.plan.get("planning", {}).get("stage") not in {"review", "confirmed"}:
         raise ToolRejected(ErrorCode.INVALID_ARGUMENT, "当前行程不可修改。")
     request = ApplyEditRequest.model_validate(arguments)
     commit_task = None

@@ -467,7 +467,8 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
         plan, error = get_plan(plan_id)
         if error or plan is None:
             raise HTTPException(status_code=404, detail=(error or {}).get("message", "Plan not found"))
-        in_review = (plan.get("planning") or {}).get("stage") == "review"
+        # 已确认生成路书的行程同样允许在审核页继续调整并保存。
+        in_review = (plan.get("planning") or {}).get("stage") in {"review", "confirmed"}
         if review_stage is not None and in_review != review_stage:
             raise HTTPException(status_code=409, detail="当前行程阶段不支持此交通操作。")
         # 版本是整份计划的内容指纹，不是自增序号。字段顺序和数据库归一化都会改变它，

@@ -4,7 +4,7 @@ from agent.planning.planner import run_planning_action
 from service.storage import planning_jobs, review_checkpoints, review_undo
 from service.storage.travel_db import get_plan
 from service.travel.itinerary_audit import audit_plan
-from service.travel.planning import update_legacy_activity_details, validate_budget
+from service.travel.planning import REVIEW_EDIT_STAGES, update_legacy_activity_details, validate_budget
 from service.utils.model_client import validate_model
 from service.utils.replay_hooks import review_commit_interceptor
 
@@ -15,7 +15,7 @@ REVIEW_ACTIONS = frozenset({"review_changes", "optimize_routes", "recalculate_ro
 # ============试算审核变更 ============
 def preview_review_action(plan: dict, action: str, payload: dict) -> dict:
     """Compute an audit operation against a snapshot without persisting it."""
-    recalculate_candidates = action == "candidates" and plan.get("planning", {}).get("stage") == "review"
+    recalculate_candidates = action == "candidates" and plan.get("planning", {}).get("stage") in REVIEW_EDIT_STAGES
     if action not in REVIEW_ACTIONS and not recalculate_candidates:
         raise ValueError("不支持的路线审核操作")
     if "plan_version" in payload:
@@ -26,7 +26,7 @@ def preview_review_action(plan: dict, action: str, payload: dict) -> dict:
         raise planning_jobs.PlanConflict("行程已在其他页面修改，请重新读取后保存")
 
     operations = payload.get("operations")
-    if (action != "review_changes" or plan.get("planning", {}).get("stage") != "review"
+    if (action != "review_changes" or plan.get("planning", {}).get("stage") not in REVIEW_EDIT_STAGES
             or not isinstance(operations, list) or not 1 <= len(operations) <= 1000
             or not all(isinstance(operation, dict) and isinstance(operation.get("payload"), dict)
                        for operation in operations)):

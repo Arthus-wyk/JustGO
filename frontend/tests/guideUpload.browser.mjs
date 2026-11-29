@@ -127,6 +127,12 @@ try {
   await page.getByRole('button', { name: /选活动与攻略/ }).click();
   await socketAfter(beforeUpload);
   console.log('PASS the wizard opens review directly and steps preserve the saved route');
+  const modeSwitch = page.locator('.guide-mode-switch');
+  assert.equal(await modeSwitch.getAttribute('data-active-index'), '1');
+  await modeSwitch.getByRole('button', { name: '小红书自动生成' }).click();
+  assert.equal(await modeSwitch.getAttribute('data-active-index'), '0');
+  await modeSwitch.getByRole('button', { name: '手动导入攻略' }).click();
+  assert.equal(await modeSwitch.getAttribute('data-active-index'), '1');
   const upload = page.getByLabel('攻略图片');
   assert.equal(await upload.isEnabled(), true);
   await upload.setInputFiles({ name: 'guide.png', mimeType: 'image/png', buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64') });
@@ -146,8 +152,8 @@ try {
   const sendStatus = job => statusSocket.send(JSON.stringify({ type: 'generation_status', job }));
   sendStatus({ job_id: 'job', status: 'running', stage: 'route_agent' });
   await page.getByRole('status').filter({ hasText: '计算路线' }).waitFor();
-  await page.getByText('查看执行过程').click();
-  assert.equal(await page.locator('.guide-process li.current').textContent(), '7计算路线处理中');
+  assert.equal(await page.locator('.guide-current-step').textContent(), '计算路线');
+  assert.equal(await page.locator('.guide-process').count(), 0);
   sendStatus({ job_id: 'job', status: 'failed', error: '地图服务暂时不可用' });
   await page.getByText('这次生成未能完成').waitFor();
   await page.getByText('查看错误详情').click();

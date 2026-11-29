@@ -23,7 +23,7 @@ export function overnightMismatch(previous, first) {
 }
 
 export function lodgingCompletionOffer(plan, days, preferredItemId) {
-  if (plan?.planning?.stage !== 'review' || days < 2) return null;
+  if (!['review', 'confirmed'].includes(plan?.planning?.stage) || days < 2) return null;
   const items = plan.itinerary || [];
   const lodging = items.filter(item => !item.lodging_pending && item.reference_id &&
     ['hotel', 'hotel_anchor', 'hotel_arrival'].includes(item.category));
@@ -50,7 +50,7 @@ export function lodgingCompletionOffer(plan, days, preferredItemId) {
 }
 
 export function rebaseReviewAdditions(base, latest, edits) {
-  if (latest.planning.stage !== 'review' || edits.some(edit => edit.action !== 'review_place' || edit.payload.replace)) return null;
+  if (!['review', 'confirmed'].includes(latest.planning.stage) || edits.some(edit => edit.action !== 'review_place' || edit.payload.replace)) return null;
   const baseItems = new Map(base.itinerary.map(item => [item.item_id, item]));
   const savedIds = new Set(latest.itinerary.map(item => item.item_id));
   const items = [...latest.itinerary];

@@ -199,6 +199,8 @@ def pre_meal_audit(state):
         # 缓存初筛还不知道接驳时长。真实路线淘汰全部景点时，回到首轮采集补充一次。
         return {"refresh_harvest": True}
     plan["planning"]["stage"] = "review"
+    # 标记小红书自动生成的行程符合最新第 3 版契约，避免审核页误报旧规则提示。
+    plan["planning"].setdefault("generation", {})["contract_version"] = 3
     plan["planning"]["generation_issues"] = state.get("generation_warnings", [])
     plan["planning"]["generation_warnings"] = [warning["message"] for warning in state.get("generation_warnings", [])]
     audit = audit_plan(plan)

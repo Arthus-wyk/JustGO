@@ -88,17 +88,36 @@ function ScopedPage({ component: Component, ...props }) {
 
 function App() {
   const { plans, refresh, error, loading } = usePlans();
+  const location = useLocation();
+  const isRoadbookRoute = /^\/plans\/[^/]+\/sheet\/?$/.test(location.pathname);
+  const [roadbookImmersive, setRoadbookImmersive] = useState(false);
+
+  // 离开路书页面时自动恢复侧边栏显示。
+  useEffect(() => {
+    if (!isRoadbookRoute) setRoadbookImmersive(false);
+  }, [isRoadbookRoute]);
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell${isRoadbookRoute ? " is-roadbook-mode" : ""}${roadbookImmersive ? " is-immersive" : ""}`}>
       <Sidebar plans={plans} error={error} loading={loading} refresh={refresh} />
-      <main className="main-area">
+      <main className={`main-area${isRoadbookRoute ? " is-roadbook-mode" : ""}`}>
         <Routes>
           <Route path="/logs" element={<RuntimeLogs api={api} />} />
           <Route path="/" element={<WorkspacePage plans={plans} />} />
           <Route path="/plans/new" element={<NewTripForm api={api} refreshPlans={refresh} />} />
           <Route path="/plans/:planId/planning" element={<ScopedPage component={PlanningPage} api={api} refreshPlans={refresh} />} />
           <Route path="/plans/:planId/review" element={<ScopedPage component={ReviewPage} api={api} refreshPlans={refresh} />} />
-          <Route path="/plans/:planId/sheet" element={<ScopedPage component={SheetPage} api={api} />} />
+          <Route
+            path="/plans/:planId/sheet"
+            element={
+              <ScopedPage
+                component={SheetPage}
+                api={api}
+                immersive={roadbookImmersive}
+                onToggleImmersive={() => setRoadbookImmersive((value) => !value)}
+              />
+            }
+          />
           <Route path="/plans/:planId" element={<ScopedPage component={PlanDetailPage} plans={plans} refreshPlans={refresh} />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

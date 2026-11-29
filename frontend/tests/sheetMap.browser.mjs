@@ -80,14 +80,16 @@ try {
   await page.getByRole('alert').filter({ hasText: '每日概述生成失败' }).waitFor();
   assert.equal(await page.getByRole('heading', { name: '旅程总览' }).count(), 1);
   await page.getByRole('button', { name: '重试导语' }).click();
-  await page.getByText('沿湖走访北岸步道。').waitFor();
-  await page.getByRole('button', { name: '查看第 2 天概述' }).press('Enter');
-  await page.getByText('参观市立博物馆。').waitFor();
+  const overviewSection = page.locator('#roadbook-overview');
+  await overviewSection.getByText('沿湖走访北岸步道。').waitFor();
+  await page.locator('#sheet-day-1 .scrolly-day-quote').getByText('沿湖走访北岸步道。').waitFor();
+  await overviewSection.getByRole('button', { name: '查看第 2 天概述' }).press('Enter');
+  await overviewSection.getByText('参观市立博物馆。').waitFor();
   const overview = page.getByRole('group', { name: /全程路线地图/ });
   const routeColors = await overview.locator('[data-roadbook-day]').evaluateAll(lines => lines.map(line => line.getAttribute('stroke')));
   assert.equal(new Set(routeColors).size, 2);
-  await page.getByRole('button', { name: '查看第 1 天概述' }).press('Enter');
-  await page.getByRole('button', { name: '预览第 1 天 →' }).click();
+  await overviewSection.getByRole('button', { name: '查看第 1 天概述' }).press('Enter');
+  await overviewSection.getByRole('button', { name: '预览第 1 天 →' }).click();
   const map = page.getByRole('group', { name: '第 1 天路线图' });
   await map.locator('image').waitFor({ state: 'attached' });
   const labels = map.locator('.sheet-map-label .sheet-map-name');
@@ -120,13 +122,14 @@ try {
       assert(box.right <= next.left || box.left >= next.right || box.bottom <= next.top || box.top >= next.bottom);
     }
   }
-  await page.getByRole('button', { name: '第 2 天', exact: true }).click();
+  const progressNav = page.locator('.scrolly-progress-nav');
+  await progressNav.getByRole('button', { name: /^第 2 天/ }).click();
   await page.getByText('路线地图读取失败', { exact: false }).waitFor();
   await page.getByRole('group', { name: '第 2 天路线图' }).getByRole('button', { name: /1 市立博物馆/ }).waitFor();
-  assert.equal(await map.count(), 0);
+  assert.equal(await page.locator('.scrolly-day-chapter').count(), 2);
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   assert.deepEqual(errors, []);
-  console.log('PASS sheet map order, keyboard details, day switching, fallback, mobile and PNG export');
+  console.log('PASS sheet map order, keyboard details, scrollytelling day jump, fallback, mobile and PNG export');
 } finally {
   await browser.close();
 }

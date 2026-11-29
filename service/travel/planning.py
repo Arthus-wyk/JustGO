@@ -580,6 +580,9 @@ def draft_itinerary(plan: dict[str, Any], proposal: dict | None = None) -> dict[
     return updated
 
 
+REVIEW_EDIT_STAGES = frozenset({"review", "confirmed"})
+
+
 def edit_review_place(plan: dict, payload: dict) -> dict:
     from service.travel.map_planning import lookup_review_place
 
@@ -587,7 +590,7 @@ def edit_review_place(plan: dict, payload: dict) -> dict:
     planning = updated["planning"]
     items = updated["itinerary"]
     index = next((i for i, item in enumerate(items) if item["item_id"] == payload.get("item_id")), None)
-    if planning["stage"] != "review" or index is None:
+    if planning["stage"] not in REVIEW_EDIT_STAGES or index is None:
         raise ValueError("请在审核阶段选择有效的行程卡片")
     anchor = items[index]
     category = payload.get("category")
@@ -684,7 +687,7 @@ def complete_review_lodging(plan: dict, activity_id: str) -> dict:
     source = next((item for item in items if item["category"] in lodging_categories
                    and item.get("reference_id") == activity_id and not item.get("lodging_pending")), None)
     days = (date.fromisoformat(updated["end_date"]) - date.fromisoformat(updated["start_date"])).days + 1
-    if not isinstance(activity_id, str) or not activity_id or updated["planning"]["stage"] != "review" or not source or days < 2:
+    if not isinstance(activity_id, str) or not activity_id or updated["planning"]["stage"] not in REVIEW_EDIT_STAGES or not source or days < 2:
         raise ValueError("请选择当前多日行程中的有效住宿")
     hotel_name = source.get("hotel_name") or source["title"]
     poi_id = (source.get("place") or {}).get("place_id")
@@ -797,7 +800,7 @@ def _reflow_review(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def update_day_departure(plan: dict, day: int, time: str) -> dict:
-    if plan["planning"]["stage"] != "review" or type(day) is not int:
+    if plan["planning"]["stage"] not in REVIEW_EDIT_STAGES or type(day) is not int:
         raise ValueError("请在审核阶段选择有效的行程日期")
     _validate_clock(time)
     first = next((x for x in plan["itinerary"] if x["day"] == day), None)
@@ -865,7 +868,7 @@ def itinerary_for_storage(plan: dict) -> list[dict]:
 
 def move_activity(plan: dict[str, Any], item_id: str, target_day: int | None,
                   before_item_id: str | None = None) -> dict[str, Any]:
-    if (plan.get("planning") or {}).get("stage") != "review":
+    if (plan.get("planning") or {}).get("stage") not in REVIEW_EDIT_STAGES:
         raise ValueError("Activities can only be moved during itinerary review")
     days = (date.fromisoformat(plan["end_date"]) - date.fromisoformat(plan["start_date"])).days + 1
     if target_day is not None and (isinstance(target_day, bool) or not isinstance(target_day, int) or not 1 <= target_day <= days):
@@ -921,7 +924,7 @@ def move_activity(plan: dict[str, Any], item_id: str, target_day: int | None,
 
 
 def _edit_activity_fields(plan: dict[str, Any], activity_id: str, details: dict[str, Any]) -> dict:
-    if (plan.get("planning") or {}).get("stage") != "review":
+    if (plan.get("planning") or {}).get("stage") not in REVIEW_EDIT_STAGES:
         raise ValueError("Activity details can only be edited during itinerary review")
     activity = next((x for x in plan["planning"]["activities"] if x["id"] == activity_id), None)
     item = next((x for x in plan["itinerary"] if x.get("reference_id") == activity_id and x["category"] in MOVABLE_CATEGORIES), None)
@@ -989,7 +992,7 @@ def update_activity_details(plan: dict[str, Any], activity_id: str, details: dic
 
 
 def update_route_mode(plan: dict[str, Any], origin_id: str, destination_id: str, mode: str) -> dict:
-    if plan.get("planning", {}).get("stage") != "review":
+    if plan.get("planning", {}).get("stage") not in REVIEW_EDIT_STAGES:
         raise ValueError("Routes can only be changed during review")
     if mode not in {"WALK", "TRANSIT", "DRIVE"}:
         raise ValueError("Choose WALK, TRANSIT or DRIVE")
@@ -1012,7 +1015,7 @@ def update_route_mode(plan: dict[str, Any], origin_id: str, destination_id: str,
 
 
 def update_transport_stops(plan: dict, item_id: str, departure: str, arrival: str) -> dict:
-    if plan.get("planning", {}).get("stage") != "review":
+    if plan.get("planning", {}).get("stage") not in REVIEW_EDIT_STAGES:
         raise ValueError("Transport stops can only be changed during review")
     if any(not isinstance(value, str) or not 1 <= len(value.strip()) <= 200 for value in (departure, arrival)):
         raise ValueError("请填写出发站和到达站的完整名称或地址")

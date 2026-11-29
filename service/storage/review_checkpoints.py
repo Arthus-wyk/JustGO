@@ -121,7 +121,8 @@ def commit_review_changes(key: ReviewCommitKey, updated: dict, response: dict, *
             current = row_to_plan(row) if row else None
             return receipt, current
         current = row_to_plan(row) if row else None
-        if current is None or fingerprint(current) != key.plan_version or current["planning"]["stage"] != "review":
+        if (current is None or fingerprint(current) != key.plan_version
+                or current["planning"]["stage"] not in {"review", "confirmed"}):
             raise PlanConflict("行程已更新，请重新试算后确认。")
         card = None
         if intent is not None:

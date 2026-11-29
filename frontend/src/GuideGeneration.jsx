@@ -2,8 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowUp,
-  Check,
-  ChevronDown,
   CircleAlert,
   Compass,
   Paperclip,
@@ -230,8 +228,9 @@ export default function GuideGeneration({
   const needsInput = job?.status === "needs_input";
   const retryOriginal = failed && mode === (job?.mode || "manual");
   const stageLabels = job?.mode === "xhs_auto" ? { ...stages, ...autoStages } : stages;
-  const progressSteps = job?.mode === "xhs_auto" ? Object.values(autoStages) : steps;
-  const current = submitting ? -1 : progressSteps.indexOf(stageLabels[job?.stage]);
+  // 仅向用户展示当前所处的单个步骤，避免暴露完整后台流水线。
+  const currentStepText = submitting ? "正在提交攻略" : stageLabels[job?.stage] || "正在处理攻略";
+  const modeIndex = mode === "xhs_auto" ? 0 : 1;
   const canGenerate = Boolean(model) && !active && !disabled && (mode === "xhs_auto" || ((file || text.trim()) && text.length <= 20000));
   const samples = sampleGuidesFor(destination);
 
@@ -245,27 +244,43 @@ export default function GuideGeneration({
         <p className="guide-studio-sub">粘贴游记片段或直接上传截图，自动核对地图地点与路线耗时</p>
       </header>
       <div className={`guide-composer ${active ? "is-working" : ""}`}>
-        <div role="group" aria-label="攻略生成方式">
-          {[["xhs_auto", "小红书自动生成"], ["manual", "手动导入攻略"]].map(([value, label]) => (
-            <button key={value} type="button" aria-pressed={mode === value}
-              disabled={active} onClick={() => setMode(value)}>{label}</button>
-          ))}
+        <div className="guide-mode-switch-wrap">
+          <div className="guide-mode-switch" role="group" aria-label="攻略生成方式" data-active-index={modeIndex}>
+            <span className="guide-mode-slider" aria-hidden="true" />
+            {[
+              ["xhs_auto", "小红书自动生成"],
+              ["manual", "手动导入攻略"],
+            ].map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className={`guide-mode-pill ${mode === value ? "is-active" : ""}`}
+                aria-pressed={mode === value}
+                disabled={active}
+                onClick={() => setMode(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
         {hasItinerary && <p className="guided-note">重新生成成功后将覆盖现有行程编辑并重置预算明细。</p>}
         {mode === "xhs_auto" && (
-          <fieldset disabled={active || disabled}>
+          <fieldset className="guide-auto-fieldset" disabled={active || disabled}>
             <legend>旅行需求</legend>
-            <p>{destination} · {tripDays} 天</p>
-            <label>步调
-              <select value={pace} onChange={(event) => setPace(event.target.value)}>
-                <option value="relaxed">轻松</option><option value="moderate">标准</option><option value="active">紧凑</option>
-              </select>
-            </label>
-            <label>住宿
-              <select value={hotelStrategy} onChange={(event) => setHotelStrategy(event.target.value)}>
-                <option value="single">单酒店</option><option value="multi">多酒店</option>
-              </select>
-            </label>
+            <p className="guide-auto-summary">{destination} · {tripDays} 天</p>
+            <div className="guide-auto-controls">
+              <label>步调
+                <select value={pace} onChange={(event) => setPace(event.target.value)}>
+                  <option value="relaxed">轻松</option><option value="moderate">标准</option><option value="active">紧凑</option>
+                </select>
+              </label>
+              <label>住宿
+                <select value={hotelStrategy} onChange={(event) => setHotelStrategy(event.target.value)}>
+                  <option value="single">单酒店</option><option value="multi">多酒店</option>
+                </select>
+              </label>
+            </div>
           </fieldset>
         )}
         <div hidden={mode !== "manual"}>
@@ -337,16 +352,17 @@ export default function GuideGeneration({
               setFile(next || null);
             }}
           />
-          <button
-            className="secondary-button"
-            type="button"
-            disabled={active || disabled}
-            hidden={mode !== "manual"}
-            onClick={() => fileInput.current.click()}
-          >
-            <Paperclip size={16} aria-hidden="true" />
-            添加攻略图片
-          </button>
+          {mode === "manual" && (
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={active || disabled}
+              onClick={() => fileInput.current.click()}
+            >
+              <Paperclip size={16} aria-hidden="true" />
+              添加攻略图片
+            </button>
+          )}
           <button
             className="primary-button"
             type="button"
@@ -400,49 +416,14 @@ export default function GuideGeneration({
             {active && (
               <>
                 <div className="guide-status" role="status" aria-live="polite">
-                  <strong className="guide-thinking">
-                    {submitting ? "正在提交攻略" : stageLabels[job?.stage] || "正在处理攻略"}
-                  </strong>
                   <span className="guide-pulse" aria-hidden="true" />
+                  <strong key={currentStepText} className="guide-current-step">
+                    {currentStepText}
+                  </strong>
                 </div>
                 <p className="guide-status-meta">
                   已用时 {elapsed} 秒{!submitting && connection !== "connected" && " · 正在连接进度服务"}
                 </p>
-                <details className="guide-process">
-                  <summary>
-                    查看执行过程
-                    <span className="guide-process-badge">
-                      {current >= 0
-                        ? `第 ${current + 1}/${progressSteps.length} 步 · ${progressSteps[current]}`
-                        : submitting
-                          ? "正在提交"
-                          : stageLabels[job?.stage] || "准备中"}
-                    </span>
-                    <ChevronDown size={14} />
-                  </summary>
-                  {current < 0 && (
-                    <p className="guide-process-preface">
-                      {submitting
-                        ? "正在提交攻略并创建后台任务…"
-                        : job?.stage === "queued"
-                          ? "任务已入队，正在等待后台 Worker 领取并开始第 1 步…"
-                          : "正在初始化规划流程，即将进入第 1 步…"}
-                    </p>
-                  )}
-                  <ol>
-                    {progressSteps.map((label, index) => (
-                      <li
-                        key={label}
-                        className={index < current ? "done" : index === current ? "current" : ""}
-                        aria-current={index === current ? "step" : undefined}
-                      >
-                        <span className="guide-step-marker">{index < current ? <Check size={12} /> : index + 1}</span>
-                        {label}
-                        {index === current && <span className="guide-step-state">处理中</span>}
-                      </li>
-                    ))}
-                  </ol>
-                </details>
                 <p className="guide-response-note">可以刷新页面，回来后会自动续接进度。</p>
               </>
             )}

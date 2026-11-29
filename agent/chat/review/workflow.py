@@ -288,7 +288,7 @@ class ReviewWorkflow:
         except (ValueError, RuntimeError):
             return self._reply(run, "failed", [], "模型尚未配置。", "MODEL_UNAVAILABLE")
 
-        can_edit = plan.get("planning", {}).get("stage") == "review"
+        can_edit = plan.get("planning", {}).get("stage") in {"review", "confirmed"}
         runtime = ReviewRuntime(run, plan, ledger, adapter)
         restore_runtime(runtime)
         try:

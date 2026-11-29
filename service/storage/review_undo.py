@@ -73,7 +73,8 @@ def save(plan_id: str, intent: EditIntent, updated: dict) -> tuple[dict, dict | 
 def save_locked_edit(cursor, plan_id: str, row: dict, original: dict, intent: EditIntent,
                      updated: dict) -> tuple[dict, dict | None]:
     """Record an undo-eligible edit under an already acquired plan row lock."""
-    if fingerprint(original) != intent.plan_version or original.get("planning", {}).get("stage") != "review":
+    if (fingerprint(original) != intent.plan_version
+            or original.get("planning", {}).get("stage") not in {"review", "confirmed"}):
         raise PlanConflict(_CONFLICT)
     budget_only = intent.kind == "budget"
     if (budget_only and original["budget"] == updated["budget"]) or (
@@ -113,7 +114,8 @@ def undo(plan_id: str, actor_id: str, conversation_id: str, action_id: str, plan
             raise PlanConflict(_CONFLICT)
         if row["status"] == "undo_done":
             return state["receipt"]
-        if current.get("planning", {}).get("stage") != "review" or fingerprint(current) != plan_version:
+        if (current.get("planning", {}).get("stage") not in {"review", "confirmed"}
+                or fingerprint(current) != plan_version):
             raise PlanConflict(_CONFLICT)
         _write_columns(cursor, plan_id, state["before"])
         restored = row_to_plan(_read_row(cursor, plan_id))
@@ -143,7 +145,8 @@ def cards(plan_id: str, actor_id: str, conversation_id: str) -> list[dict]:
                 continue
             card = state["card"]
             status = ("undone" if row["status"] == "undo_done" else "ready"
-                      if card["plan_version"] == version and current.get("planning", {}).get("stage") == "review"
+                      if card["plan_version"] == version
+                      and current.get("planning", {}).get("stage") in {"review", "confirmed"}
                       else "stale")
             cards.append({**card, "status": status})
         return cards

@@ -105,6 +105,12 @@ async function downloadMap(svg, stations, title, subtitle, legend, source) {
   const artwork = svg.cloneNode(true);
   // shortcut: standalone SVG rasterization cannot load external POI photos; embed image bytes if photo export is added.
   artwork.querySelectorAll("foreignObject").forEach(node => node.remove());
+  // 导出静态图时恢复全部路段与点位为完整不透明度，避免受滚动叙事渐进高亮状态影响。
+  artwork.querySelectorAll(".is-upcoming, .is-dimmed").forEach(node => {
+    node.classList.remove("is-upcoming", "is-dimmed");
+    node.removeAttribute("opacity");
+  });
+  artwork.querySelectorAll(".sheet-map-pin-halo").forEach(node => node.remove());
   const blob = new Blob([new XMLSerializer().serializeToString(artwork)], { type: "image/svg+xml;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   try {
@@ -144,7 +150,7 @@ async function downloadMap(svg, stations, title, subtitle, legend, source) {
   } finally { URL.revokeObjectURL(url); }
 }
 
-export default function SheetDayMap({ api, planId, day, date, title, stops, onStation }) {
+export default function SheetDayMap({ api, planId, day, date, title, stops, onStation, activeStopNumber = null }) {
   const svg = useRef(null);
   const [map, setMap] = useState({ busy: true });
   const [revision, setRevision] = useState(0);
@@ -171,6 +177,8 @@ export default function SheetDayMap({ api, planId, day, date, title, stops, onSt
   const usedModes = [...new Set(data.lines.map(line => line.mode))];
   const legend = usedModes.map(mode => modeLabel[mode]).join("　");
   const source = basemap?.image ? "地图与保存路线：高德地图" : pins.length ? "已定位地点与路线示意" : "当天暂无可绘制的地点";
+  const hasProgress = Number.isInteger(activeStopNumber) && activeStopNumber > 0;
+  const activeStation = hasProgress ? data.stations.find(station => station.number === activeStopNumber) : null;
 
   async function save() {
     setSaving(true);
@@ -181,13 +189,23 @@ export default function SheetDayMap({ api, planId, day, date, title, stops, onSt
   }
 
   return <div className="sheet-map">
-    <div className="sheet-map-heading"><span>{subtitle}</span><button type="button" className="secondary-button" disabled={saving || map.busy} onClick={save}>{saving ? "正在生成图片…" : "保存为图片"}</button></div>
+    <div className="sheet-map-heading">
+      <div className="sheet-map-heading-meta">
+        <span>{subtitle}</span>
+        {activeStation && (
+          <span className="sheet-map-active-hud" aria-live="polite">
+            打卡进度 {activeStation.number}/{data.stations.length} · {activeStation.title}
+          </span>
+        )}
+      </div>
+      <button type="button" className="secondary-button" disabled={saving || map.busy} onClick={save}>{saving ? "正在生成图片…" : "保存为图片"}</button>
+    </div>
     {map.busy && <p role="status" className="guided-note">正在读取路线底图…</p>}
     {map.error && <p role="status" className="guided-note">路线地图读取失败，仍可查看当天站点。 <button type="button" onClick={() => setRevision(value => value + 1)}>重试地图</button></p>}
     <svg ref={svg} className="sheet-map-art" viewBox={`0 0 ${width} ${mapHeight}`} width={width} height={mapHeight} role="group" aria-label={`第 ${day} 天路线图`}>
-      <defs><pattern id="sheet-map-grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#d8ccb6" strokeWidth="1" /></pattern></defs>
+      <defs><pattern id={`sheet-map-grid-${day}`} width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#d8ccb6" strokeWidth="1" /></pattern></defs>
       <rect width={width} height={mapHeight} fill={paper} />
-      {basemap?.image ? <image href={basemap.image} width={width} height={height} /> : <rect width={width} height={height} fill="url(#sheet-map-grid)" />}
+      {basemap?.image ? <image href={basemap.image} width={width} height={height} /> : <rect width={width} height={height} fill={`url(#sheet-map-grid-${day})`} />}
       {[...legs].map(([origin, { mode, paths }]) => {
         const edges = paths.flatMap(points => points.slice(1).map((end, index) => {
           const start = points[index];
@@ -196,12 +214,16 @@ export default function SheetDayMap({ api, planId, day, date, title, stops, onSt
         const arrow = direction(edges, 0.77);
         const midpoint = direction(edges, 0.5);
         const { color, dash, Icon } = modes[mode] || defaultMode;
-        return <g key={origin} aria-label={modeLabel[mode]}>
+        // 随着滚动推进，已走过和当前到达的路段保持饱满高亮，尚未到达的路段柔和淡化。
+        const isCurrentLeg = hasProgress && origin === activeStopNumber - 1;
+        const isUpcomingLeg = hasProgress && origin >= activeStopNumber;
+        const legClass = `sheet-map-leg${isCurrentLeg ? " is-current-leg" : ""}${isUpcomingLeg ? " is-upcoming" : ""}`;
+        return <g key={origin} className={legClass} aria-label={modeLabel[mode]}>
           {paths.map((points, index) => {
             const polyline = points.map(point => point.join(",")).join(" ");
             return <g key={index}>
-              <polyline points={polyline} fill="none" stroke={paper} strokeWidth="7" strokeLinejoin="round" />
-              <polyline points={polyline} fill="none" stroke={color} strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" strokeDasharray={dash} />
+              <polyline points={polyline} fill="none" stroke={paper} strokeWidth={isCurrentLeg ? "10" : "7"} strokeLinejoin="round" />
+              <polyline points={polyline} fill="none" stroke={color} strokeWidth={isCurrentLeg ? "5.5" : "4"} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={dash} />
             </g>;
           })}
           {arrow && <path transform={`${arrow.translate} ${arrow.rotate}`} d="M-7-6L7 0-7 6Z" fill={color} stroke={paper} strokeWidth="1" />}
@@ -215,13 +237,16 @@ export default function SheetDayMap({ api, planId, day, date, title, stops, onSt
       <g fontFamily="Microsoft YaHei UI, PingFang SC, sans-serif" fill={ink}>
         {pins.map(pin => {
           const { number, x, y } = pin;
-          return <g key={number} className="sheet-map-pin" role="button" tabIndex="0" aria-label={`${number} ${pin.title} ${pin.time}`}
+          const isActivePin = hasProgress && number === activeStopNumber;
+          const isUpcomingPin = hasProgress && number > activeStopNumber;
+          return <g key={number} className={`sheet-map-pin${isActivePin ? " is-active" : ""}${isUpcomingPin ? " is-upcoming" : ""}`} role="button" tabIndex="0" aria-label={`${number} ${pin.title} ${pin.time}`}
             onClick={() => onStation(number)} onKeyDown={event => {
               if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onStation(number); }
             }}>
             <title>{pin.title} {pin.time}</title>
             {(x !== pin.anchorX || y !== pin.anchorY) && <path d={`M${pin.anchorX} ${pin.anchorY}L${x} ${y}`} stroke={ink} strokeWidth="2" />}
-            <circle cx={x} cy={y} r="30" fill="#fffaf0" stroke={ink} strokeWidth="2" />
+            {isActivePin && <circle className="sheet-map-pin-halo" cx={x} cy={y} r="38" fill="none" stroke="#1f4e43" strokeWidth="3.5" />}
+            <circle cx={x} cy={y} r={isActivePin ? "33" : "30"} fill="#fffaf0" stroke={isActivePin ? "#1f4e43" : ink} strokeWidth={isActivePin ? "4" : "2"} />
             <text x={x} y={y} textAnchor="middle" dominantBaseline="central" fontSize="17" fontWeight="700">{number}</text>
             <foreignObject x={x - 27} y={y - 27} width="54" height="54" pointerEvents="none">
               <div className="roadbook-photo-pin">
@@ -235,8 +260,9 @@ export default function SheetDayMap({ api, planId, day, date, title, stops, onSt
         {labels.map(({ station, lines, x, y, width: labelWidth, height: labelHeight }) => {
           const role = stationRole(station.number - 1, data.stations.length);
           const meta = [station.number, station.time, role, !station.coordinate && "地点待确认"].filter(Boolean).join("　");
-          return <g key={station.number} className="sheet-map-label" onClick={() => onStation(station.number)}>
-            <rect x={x} y={y} width={labelWidth} height={labelHeight} rx="5" fill="#fffaf0" stroke={ink} />
+          const isActiveLabel = hasProgress && station.number === activeStopNumber;
+          return <g key={station.number} className={`sheet-map-label${isActiveLabel ? " is-active" : ""}`} onClick={() => onStation(station.number)}>
+            <rect x={x} y={y} width={labelWidth} height={labelHeight} rx="5" fill={isActiveLabel ? "#edf5f2" : "#fffaf0"} stroke={isActiveLabel ? "#1f4e43" : ink} strokeWidth={isActiveLabel ? "2.5" : "1"} />
             <text x={x + 12} y={y + 25} fontSize="20" textLength={meta.length * 14 > labelWidth - 24 ? labelWidth - 24 : undefined} lengthAdjust="spacingAndGlyphs">{meta}</text>
             <text className="sheet-map-name" fontSize="28" fontWeight="600">{lines.map((line, index) =>
               <tspan key={index} x={x + 12} y={y + 55 + index * 31}>{line}</tspan>)}</text>

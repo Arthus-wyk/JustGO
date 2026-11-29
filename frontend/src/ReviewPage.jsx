@@ -18,6 +18,7 @@ import {
   ArrowUp,
   BookmarkMinus,
   CalendarDays,
+  ChevronDown,
   Clock3,
   GripVertical,
   Plus,
@@ -38,6 +39,13 @@ import { BusyStatus, ConfirmDialog, LoadError, useUnsavedChanges } from "./plann
 const encode = encodeURIComponent;
 const modes = { WALK: "步行", TRANSIT: "公交", DRIVE: "驾车" };
 const PHOTO_CATEGORIES = new Set(["attraction", "food", "hotel", "hotel_anchor", "hotel_arrival"]);
+// 隐藏门票/酒店/餐饮/交通价格未知等预算补充提示，仅保留真实冲突与超预算告警。
+const HIDDEN_AUDIT_ISSUE_TYPES = new Set([
+  "unknown_ticket_cost",
+  "unknown_hotel_cost",
+  "unknown_food_cost",
+  "unknown_transport_cost",
+]);
 
 function LodgingCompletionDialog({ hotel, busy, error, onClose, onConfirm }) {
   const dialog = useRef(null);
@@ -103,6 +111,9 @@ export default function ReviewPage({ api, refreshPlans }) {
   const [map, setMap] = useState(null);
   const [mapError, setMapError] = useState("");
   const [mapBusy, setMapBusy] = useState(false);
+  const [selectedStopId, setSelectedStopId] = useState(null);
+  const [mapFocus, setMapFocus] = useState(null);
+  const focusSeq = useRef(0);
   const [busy, setBusy] = useState(false);
   const requestBusy = useRef(false);
   const reloadLock = useRef(false);
@@ -120,6 +131,7 @@ export default function ReviewPage({ api, refreshPlans }) {
   const [pendingDeleteItem, setPendingDeleteItem] = useState(null);
   const [dismissedHotel, setDismissedHotel] = useState(null);
   const [preferredHotelItem, setPreferredHotelItem] = useState(null);
+  const [pendingOpen, setPendingOpen] = useState(false);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -180,6 +192,11 @@ export default function ReviewPage({ api, refreshPlans }) {
       active = false;
     };
   }, [api, planId, navigate, revision]);
+
+  useEffect(() => {
+    setSelectedStopId(null);
+    setMapFocus(null);
+  }, [day]);
 
   useEffect(() => {
     if (savedVersion.current === null) return;
@@ -276,7 +293,7 @@ export default function ReviewPage({ api, refreshPlans }) {
         optimize_routes: "review/optimize",
         confirm: "review/confirm",
         recalculate_routes: "review/recalculate",
-        candidates: plan?.planning?.stage === "review"
+        candidates: ["review", "confirmed"].includes(plan?.planning?.stage)
           ? "review/recalculate"
           : "planning/transport-options/refresh",
       };
@@ -365,7 +382,7 @@ export default function ReviewPage({ api, refreshPlans }) {
       setError("请等待当前修改保存完成。");
       return;
     }
-    if (planVersion !== savedVersion.current || plan?.planning?.stage !== "review") {
+    if (planVersion !== savedVersion.current || !["review", "confirmed"].includes(plan?.planning?.stage)) {
       setError("行程已更新，请重新向路线助手发起编辑。");
       return;
     }
@@ -531,7 +548,9 @@ export default function ReviewPage({ api, refreshPlans }) {
   const state = plan.planning || {};
   const hotelIds = Array.isArray(state.selected_hotel) ? state.selected_hotel : [state.selected_hotel];
   const selectedHotels = hotelIds.map((id) => (state.hotel_candidates || []).find((hotel) => hotel.id === id)?.name).filter(Boolean);
-  const editable = state.stage === "review";
+  // 已确认生成路书的行程也允许在审核页继续修改，修改后路书自动同步最新安排。
+  const editable = ["review", "confirmed"].includes(state.stage);
+  const isConfirmed = state.stage === "confirmed";
   const days =
     Math.round((new Date(`${plan.end_date}T00:00:00Z`) - new Date(`${plan.start_date}T00:00:00Z`)) / 86400000) + 1;
   const lodgingOffer =
@@ -546,7 +565,8 @@ export default function ReviewPage({ api, refreshPlans }) {
   const mismatched = overnightMismatch(previousEnd, items[0]);
   const pending = (state.unscheduled_items || []).filter((item) =>
     item.pending_source || item.manual_pending || item.unscheduled_source === "system");
-  const legacy = state.generation?.contract_version !== 3;
+  // 小红书自动生成的行程采用最新规则，不显示旧规则提醒。
+  const legacy = state.generation_mode !== "xhs_auto" && state.generation?.contract_version !== 3;
   const costs = audit?.budget;
   const guideText = state.guide_days?.find((section) => section.day === day)?.text;
   const mapHasDraftChanges = edits.some((edit) =>
@@ -589,7 +609,9 @@ export default function ReviewPage({ api, refreshPlans }) {
     reloadPlan();
   }
 
-  const issues = (audit?.issues || []).map((issue, index) => ({ ...auditDestination(issue, plan), message: issue.message, index }));
+  const issues = (audit?.issues || [])
+    .filter((issue) => !HIDDEN_AUDIT_ISSUE_TYPES.has(issue.type))
+    .map((issue, index) => ({ ...auditDestination(issue, plan), message: issue.message, index }));
   const isOnRoute = (issue) => issue.day >= 1 && issue.day <= days;
   function issueHints(matches) {
     return issues
@@ -670,6 +692,31 @@ export default function ReviewPage({ api, refreshPlans }) {
     }
   }
 
+  // 点击左侧行程卡片时通知地图定位到该点，忽略卡片内按钮、表单与拖拽手柄操作。
+  function handleStopCardClick(event, item, isPending) {
+    if (isPending) return;
+    if (event.target.closest("button, a, input, select, textarea, summary, label, form, .review-drag-handle")) {
+      return;
+    }
+    if (window.getSelection?.()?.toString().trim()) return;
+    setSelectedStopId(item.item_id);
+    focusSeq.current += 1;
+    setMapFocus({ itemId: item.item_id, seq: focusSeq.current });
+  }
+
+  // 点击地图上的坐标点时同步高亮并滚动到对应行程卡片。
+  function handleSelectMapPoint(itemId) {
+    setSelectedStopId(itemId);
+    focusSeq.current += 1;
+    setMapFocus({ itemId, seq: focusSeq.current });
+    const cardNode = document.getElementById(`review-${itemId}`);
+    if (cardNode) {
+      cardNode.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  const activeMapData = draftMaps ? (draftMaps[day]?.points ? draftMaps[day] : null) : map?.points && !mapError ? map : null;
+
   function card(item, isPending = false) {
     const movable = editable && isMovableStop(item);
     const lodging = ["hotel", "hotel_anchor", "hotel_arrival"].includes(item.category);
@@ -679,17 +726,19 @@ export default function ReviewPage({ api, refreshPlans }) {
         ? { main: "正餐", dessert: "甜点" }[meal] || "餐饮（暂按正餐排程）"
         : categoryLabels[item.category];
     const reason = item.reason || state.generation?.stops?.find((stop) => stop.activity_id === item.reference_id)?.reason;
-    const index = map?.points?.findIndex((p) => p.item_id === item.item_id) ?? -1;
+    const index = activeMapData?.points?.findIndex((p) => p.item_id === item.item_id) ?? -1;
     const hasThumb = PHOTO_CATEGORIES.has(item.category);
     const movableStops = items.filter((x) => isMovableStop(x));
     const movableIndex = movableStops.findIndex((x) => x.item_id === item.item_id);
+    const isSelected = !isPending && selectedStopId === item.item_id;
 
     return (
       <article
         key={item.item_id}
         id={`review-${item.item_id}`}
         tabIndex={-1}
-        className={`review-stop ${movable ? "movable" : "fixed"} ${dragged === item.item_id ? "dragging" : ""}`}
+        onClick={(event) => handleStopCardClick(event, item, isPending)}
+        className={`review-stop ${movable ? "movable" : "fixed"} ${dragged === item.item_id ? "dragging" : ""} ${!isPending && index >= 0 ? "is-locatable" : ""} ${isSelected ? "is-selected" : ""}`}
       >
         <div className="review-stop-main">
           <div className="review-stop-content">
@@ -1003,7 +1052,7 @@ export default function ReviewPage({ api, refreshPlans }) {
             </p>
           </header>
           <div className="review-top-actions">
-            {editable ? (
+            {!isConfirmed ? (
               <button type="button" className="primary-button" disabled={busy} onClick={confirmItinerary}>
                 确认并生成行程单
               </button>
@@ -1316,17 +1365,38 @@ export default function ReviewPage({ api, refreshPlans }) {
             </section>
 
             <aside
-              className={`review-pending ${target === "null:end" ? "target" : ""}`}
+              className={`review-pending ${pendingOpen ? "is-open" : "is-collapsed"} ${target === "null:end" ? "target" : ""}`}
               {...(editable ? dropProps(null) : {})}
             >
-              <h2>
-                备选池 <small>{pending.length}</small>
-              </h2>
-              <p className="guided-note">暂时不去的地点可以先放在这里，切换日期后随时加回行程。</p>
-              {pending.length ? (
-                pending.map((item) => card(item, true))
-              ) : (
-                <div className="review-pending-empty">暂无备选地点 · 可把卡片拖拽或移至此处暂存</div>
+              <div className="review-pending-header">
+                <h2 className="review-pending-heading">
+                  <button
+                    type="button"
+                    className="review-pending-toggle"
+                    aria-expanded={pendingOpen}
+                    aria-controls="review-pending-body"
+                    onClick={() => setPendingOpen((open) => !open)}
+                  >
+                    <span className="review-pending-title">
+                      <span>备选池</span>
+                      <small>{pending.length}</small>
+                    </span>
+                    <span className="review-pending-toggle-hint">
+                      <span>{dragged ? "拖放至此暂存" : pendingOpen ? "收起" : "展开"}</span>
+                      <ChevronDown size={16} aria-hidden="true" className="review-pending-chevron" />
+                    </span>
+                  </button>
+                </h2>
+              </div>
+              {pendingOpen && (
+                <div id="review-pending-body" className="review-pending-body">
+                  <p className="guided-note">暂时不去的地点可以先放在这里，切换日期后随时加回行程。</p>
+                  {pending.length ? (
+                    <div className="review-pending-list">{pending.map((item) => card(item, true))}</div>
+                  ) : (
+                    <div className="review-pending-empty">暂无备选地点 · 可把卡片拖拽或移至此处暂存</div>
+                  )}
+                </div>
               )}
             </aside>
           </div>
@@ -1335,11 +1405,22 @@ export default function ReviewPage({ api, refreshPlans }) {
             <section className="review-map-panel" aria-label={`第${day}天的路线地图`}>
               <div className="review-map-caption">
                 <strong>第 {day} 天行程路线图</strong>
-                <span>地点编号对应左侧时间轴</span>
+                <span>点击左侧卡片可定位站点</span>
               </div>
               {draftMaps ? (
                 draftMaps[day]?.points ? (
-                  <RouteMap data={draftMaps[day]} />
+                  <RouteMap
+                    data={draftMaps[day]}
+                    items={items}
+                    routes={plan.routes || []}
+                    selectedItemId={selectedStopId}
+                    focusRequest={mapFocus}
+                    onSelectPoint={handleSelectMapPoint}
+                    onResetFocus={() => {
+                      setSelectedStopId(null);
+                      setMapFocus(null);
+                    }}
+                  />
                 ) : (
                   <div className="review-map-placeholder">当天草稿暂无可用地图</div>
                 )
@@ -1348,7 +1429,18 @@ export default function ReviewPage({ api, refreshPlans }) {
                   正在读取当天路线地图…
                 </div>
               ) : map?.points && !mapError ? (
-                <RouteMap data={map} />
+                <RouteMap
+                  data={map}
+                  items={items}
+                  routes={plan.routes || []}
+                  selectedItemId={selectedStopId}
+                  focusRequest={mapFocus}
+                  onSelectPoint={handleSelectMapPoint}
+                  onResetFocus={() => {
+                    setSelectedStopId(null);
+                    setMapFocus(null);
+                  }}
+                />
               ) : (
                 <div className="review-map-placeholder" role="status">
                   {mapError || "确认地点后显示路线地图"}
@@ -1454,7 +1546,9 @@ export default function ReviewPage({ api, refreshPlans }) {
 
           <div className="guided-primary-actions">
             <span className="guided-note">
-              {editable ? "路线满意后点击页首「确认并生成行程单」，即可获得可打印、可记账的杂志风路书。" : "行程已定稿，可随时打开路书查看或导出 PDF。"}
+              {!isConfirmed
+                ? "路线满意后点击页首「确认并生成行程单」，即可获得可打印、可查看的沉浸式路书。"
+                : "行程已生成路书，仍可随时在此调整并保存，修改会自动同步到路书。"}
             </span>
           </div>
         </section>

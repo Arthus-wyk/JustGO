@@ -15,6 +15,7 @@ from service.travel.planning import (
     complete_review_lodging,
     remove_review_activity,
     MOVABLE_CATEGORIES,
+    REVIEW_EDIT_STAGES,
     validate_budget,
 )
 from service.travel.map_planning import resolve_activity_place
@@ -34,7 +35,7 @@ def coordinator(state: PlanningState) -> dict:
         plan = _save_choices(plan, payload)
     if action == 'review_changes':
         operations = payload.get('operations')
-        if plan.get('planning', {}).get('stage') != 'review' or not isinstance(operations, list) or not 1 <= len(operations) <= 1000:
+        if plan.get('planning', {}).get('stage') not in REVIEW_EDIT_STAGES or not isinstance(operations, list) or not 1 <= len(operations) <= 1000:
             raise ValueError('行程修改格式无效，请在审核阶段保存')
         if "day_departures" not in plan["planning"]:
             departures = {}
@@ -115,7 +116,7 @@ def coordinator(state: PlanningState) -> dict:
         if plan["planning"]["stage"] == "review":
             plan["planning"]["needs_replan"] = True
     elif action == "exclude_activity":
-        if plan.get("planning", {}).get("stage") != "review":
+        if plan.get("planning", {}).get("stage") not in REVIEW_EDIT_STAGES:
             raise ValueError("请在每日行程草稿中移除地点")
         activity_id = payload.get("activity_id")
         plan = select_activities(plan, {activity_id: "exclude"})
@@ -130,17 +131,17 @@ def coordinator(state: PlanningState) -> dict:
     elif action == "update_budget":
         plan["budget"] = validate_budget(payload.get("budget"))
     elif action == "acknowledge_purchase":
-        if plan.get("planning", {}).get("stage") != "review":
+        if plan.get("planning", {}).get("stage") not in REVIEW_EDIT_STAGES:
             raise ValueError("请在路线审核时确认已购项目变更")
         record = next((x for x in plan["planning"].get("purchases", []) if x["reference_id"] == payload.get("reference_id")), None)
         if record is None:
             raise ValueError("未找到购买记录")
         record["change_acknowledged"] = True
     elif action == "optimize_routes":
-        if plan["planning"]["stage"] != "review":
+        if plan["planning"]["stage"] not in REVIEW_EDIT_STAGES:
             raise ValueError("请在路线审核时重排行程")
     elif action == "recalculate_routes":
-        if plan.get("planning", {}).get("stage") != "review":
+        if plan.get("planning", {}).get("stage") not in REVIEW_EDIT_STAGES:
             raise ValueError("请在路线审核时重新计算路线")
         # Rebuild adjacency as well as durations; do not regenerate chosen stops.
         by_day = {}

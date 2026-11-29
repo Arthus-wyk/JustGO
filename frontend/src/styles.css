@@ -323,6 +323,12 @@ input[type="radio"], input[type="checkbox"] { accent-color: var(--accent); }
   min-width: 0;
   padding: clamp(28px, 3.8vw, 48px) var(--page-inset) 64px;
 }
+.main-area.is-roadbook-mode {
+  padding: 0;
+}
+.app-shell.is-roadbook-mode.is-immersive > .sidebar {
+  display: none;
+}
 .welcome-page, .detail-page, .logs-page {
   margin-inline: auto;
   max-width: var(--workspace-width);
