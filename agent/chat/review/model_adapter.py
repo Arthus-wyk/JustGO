@@ -33,6 +33,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from random import uniform
 from threading import Event, Lock
 from time import monotonic
 from typing import Callable, Iterator, Literal
@@ -69,9 +70,10 @@ class ReviewModelError(Exception):
     仅封装标准业务错误码 (code)，并提供故障阶段 (stage) 映射及证据降级可行性判定。
     """
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, detail_code: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.detail_code = detail_code
 
     @property
     def stage(self) -> str:
@@ -345,6 +347,7 @@ class ModelAdapter:
         format_schema = None if tool_execution else schema
         sent_round = False
         recoveries = set()
+        retry_count = 0
         corrected_final = False
 
         with budget.active():
@@ -391,9 +394,17 @@ class ModelAdapter:
                         AttributeError, TypeError, KeyError, RecursionError) as exc:
                     # 异常分类与参数拒绝识别
                     parameter = _rejected_parameter(exc)
-                    failure = ReviewModelError("MODEL_PARAMETER_REJECTED" if parameter else _classify(exc))
+                    if parameter:
+                        failure = ReviewModelError("MODEL_PARAMETER_REJECTED", detail_code=parameter)
+                    else:
+                        code_name = _classify(exc)
+                        failure = ReviewModelError(code_name, detail_code=_classify_detail(exc))
                     path = getattr(exc, "path", "$") if failure.code in _FINAL else None
-                    delay = _retry_delay(exc) if failure.code in _TEMPORARY else 0
+                    retry_after = _retry_delay(exc) if failure.code in _TEMPORARY else 0
+                    delay = (
+                        retry_after if retry_after > 0
+                        else (_backoff_delay(retry_count) if failure.code in _TEMPORARY else 0)
+                    )
                 finally:
                     model_wire_policy.reset(token)
 
@@ -401,8 +412,14 @@ class ModelAdapter:
                 code = failure.code
                 action = None
                 if attempt < 3 and delay < budget.remaining():
-                    # 决策 1：网络抖动或空回复 -> 原样重试
-                    if code in _TEMPORARY and choice != "required" and "retry" not in recoveries:
+                    # 决策 1：网络抖动/超时/429/5xx -> 指数退避重试（最多 2 次）；空响应先原样重试 1 次
+                    if (
+                        code in {"MODEL_TIMEOUT", "MODEL_UNAVAILABLE"}
+                        and choice != "required"
+                        and retry_count < 2
+                    ):
+                        action = "retry"
+                    elif code == "EMPTY_MODEL_RESPONSE" and choice != "required" and retry_count == 0:
                         action = "retry"
                     # 决策 2：required 参数被拒或报错 -> 降级为 auto
                     elif (code in _TEMPORARY or parameter == "tool_choice") and choice == "required":
@@ -425,27 +442,31 @@ class ModelAdapter:
                             tools, choice = [], None
                             corrected_final = True
                             messages = structured_messages(messages, schema)
-                # 同一种自愈动作最多执行一次，防止陷入相同策略的自愈死循环
-                if action in recoveries:
+                # 非 retry 类自愈动作最多执行一次，防止陷入相同策略的死循环
+                if action != "retry" and action in recoveries:
                     action = None
                 fields = request_context.get()
                 log_token = request_context.set({key: fields[key] for key in ("request_id",) if key in fields})
                 try:
-                    record_event("review_model_error", {**options, "code": code, "stage": failure.stage,
-                                                        "action": action or "stop", "path": path})
+                    record_event("review_model_error", {**options, "code": code, "detail_code": failure.detail_code,
+                                                        "stage": failure.stage, "action": action or "stop",
+                                                        "path": path, "retry_delay_s": round(delay, 3) if action == "retry" else 0})
                 finally:
                     request_context.reset(log_token)
                 # 无法继续自愈时，直接向上抛出归一化异常
                 if action is None:
                     raise failure from None
-                recoveries.add(action)
+                if action == "retry":
+                    retry_count += 1
+                else:
+                    recoveries.add(action)
                 if choice == "required":
                     choice = "auto"
                 # [副作用]：向上下文追加纠错提示消息
                 if action == "correct":
                     messages = [*messages, {"role": "system", "content": feedback}]
-                # 若存在 Retry-After 等待时间，按要求异步休眠（回放模式下跳过真实等待）
-                if delay and not fast_retry_sleep.get():
+                # 瞬时故障重试按 Retry-After 或指数退避休眠（回放模式下跳过真实等待）
+                if action == "retry" and delay and not fast_retry_sleep.get():
                     await asyncio.sleep(delay)
 
     def _normalize(self, response, schema: dict | None, request_number: int) -> ModelTurn:
@@ -521,6 +542,8 @@ def _classify(exc: Exception) -> str:
         return "MODEL_UNAVAILABLE"
     if isinstance(exc, (httpx.HTTPStatusError, ResponseError)):
         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else exc.status_code
+        if status == 402:
+            return "MODEL_PAYMENT_REQUIRED"
         if status == 429 or status >= 500:
             return "MODEL_UNAVAILABLE"
         return "MODEL_REJECTED"
@@ -570,6 +593,33 @@ def _rejected_parameter(exc: Exception) -> str | None:
                 if param in message:
                     return param
     return None
+
+
+def _classify_detail(exc: Exception) -> str | None:
+    """提取脱敏细分故障标识，用于向用户解释失败原因（不泄露原始响应正文）。"""
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError, asyncio.TimeoutError)):
+        return "MODEL_TIMEOUT"
+    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError, ConnectionError)):
+        return "MODEL_NETWORK_ERROR"
+    if isinstance(exc, (httpx.HTTPStatusError, ResponseError)):
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else exc.status_code
+        if status == 402:
+            return "MODEL_PAYMENT_REQUIRED"
+        if status in {401, 403}:
+            return "MODEL_AUTH_FAILED"
+        if status == 429:
+            return "MODEL_RATE_LIMITED"
+        if status >= 500:
+            return f"HTTP_{status}"
+        return f"HTTP_{status}"
+    if isinstance(exc, StructuredOutputError):
+        return exc.code
+    return None
+
+
+def _backoff_delay(retry_count: int) -> float:
+    """计算瞬时模型故障的指数退避 + 抖动休眠时长（秒）。"""
+    return 0.3 * (2 ** retry_count) + uniform(0.0, 0.1)
 
 
 def _retry_delay(exc: Exception) -> float:

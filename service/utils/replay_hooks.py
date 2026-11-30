@@ -18,6 +18,7 @@ ocr_interceptor: ContextVar[Any | None] = ContextVar("replay_ocr_interceptor", d
 xhs_interceptor: ContextVar[Any | None] = ContextVar("replay_xhs_interceptor", default=None)
 review_commit_interceptor: ContextVar[Any | None] = ContextVar("replay_review_commit_interceptor", default=None)
 review_rewrite_interceptor: ContextVar[Any | None] = ContextVar("replay_review_rewrite_interceptor", default=None)
+memory_interceptor: ContextVar[Any | None] = ContextVar("replay_memory_interceptor", default=None)
 deterministic_ids: ContextVar[bool] = ContextVar("replay_deterministic_ids", default=False)
 fast_retry_sleep: ContextVar[bool] = ContextVar("replay_fast_retry_sleep", default=False)
 
@@ -38,6 +39,7 @@ def activate_replay_hooks(
     xhs: Any | None = None,
     review_commit: Any | None = None,
     review_rewrite: Any | None = None,
+    memory: Any | None = None,
     deterministic: bool | None = None,
     fast_sleep: bool | None = None,
 ) -> Iterator[None]:
@@ -55,6 +57,8 @@ def activate_replay_hooks(
         tokens.append((review_commit_interceptor, review_commit_interceptor.set(review_commit)))
     if review_rewrite is not None:
         tokens.append((review_rewrite_interceptor, review_rewrite_interceptor.set(review_rewrite)))
+    if memory is not None:
+        tokens.append((memory_interceptor, memory_interceptor.set(memory)))
     if deterministic is not None:
         tokens.append((deterministic_ids, deterministic_ids.set(deterministic)))
     if fast_sleep is not None:

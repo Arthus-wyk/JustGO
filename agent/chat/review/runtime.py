@@ -16,7 +16,7 @@ from agent.chat.review.loop import run_agent
 from agent.chat.review.model_adapter import ModelAdapter, ReviewModelError, RunBudget
 from agent.chat.review.prompts import SEARCH_PROMPT
 from agent.chat.review.rewrite import RewrittenPlan, SubTaskIntent
-from agent.chat.review.search import NearbySearch, point, restaurant_keyword, search_named_place
+from agent.chat.review.search import NearbySearch, TRAVEL_MODE_SPECS, point, restaurant_keyword, search_named_place
 from agent.tools.context import ToolContext
 from agent.tools.schemas.errors import ErrorCode, ToolRejected
 from agent.tools.schemas.outputs import ToolResult, failure
@@ -31,6 +31,10 @@ class ReviewRun:
     budget: RunBudget = field(default_factory=RunBudget)
     messages: list[str] = field(default_factory=list, repr=False)
     history: list[HistoryTurn] = field(default_factory=list, repr=False)
+    session_summary: dict | None = field(default=None, repr=False)
+    summary_watermark: int = 0
+    memory_read: dict | None = field(default=None, repr=False)
+    memory_metrics: dict = field(default_factory=dict, repr=False)
     tool_events: list[dict] = field(default_factory=list, repr=False)
     last_rewritten: str | None = None
     replies: dict[str, tuple[str, dict]] = field(default_factory=dict)
@@ -170,9 +174,13 @@ class ReviewRuntime:
         self.authorize(arguments, context)
         request = SearchInput.model_validate(arguments)
         key = request.model_copy(update={"query": request.query.strip()}).model_dump_json()
-        if key not in self.delegations:
-            self.delegations[key] = await self._delegate(request)
-        return self.delegations[key]
+        if key in self.delegations:
+            return self.delegations[key]
+        outcome = await self._delegate(request)
+        # 仅缓存成功的核验结果；失败结果不写入 runtime 缓存，避免阻塞重试或换参。
+        if isinstance(outcome, dict):
+            self.delegations[key] = outcome
+        return outcome
 
     async def search_named(self, arguments: dict, context: ToolContext) -> dict:
         self.authorize(arguments, context)
@@ -237,6 +245,7 @@ class ReviewRuntime:
                         "plan_version": run.version,
                         "city": request.city,
                         "category": request.category,
+                        "travel_mode": request.travel_mode,
                         "radius_meters": request.radius_meters,
                         "candidate_count": request.candidate_count,
                         "query": request.query,
@@ -265,6 +274,23 @@ class ReviewRuntime:
             if exc.code in {"BUDGET_EXHAUSTED", "MAP_BUDGET_EXHAUSTED"}:
                 if task.candidates:
                     self.record_search(task, list(task.candidates))
+                # 若仅搜索子助手 8 轮配额用尽而父助手仍有全局预算，返回非致命错误让父助手优雅向用户说明
+                if exc.code == "BUDGET_EXHAUSTED":
+                    try:
+                        parent_has_budget = (
+                            run.budget.rounds < 14
+                            and run.budget.requests < 22
+                            and run.budget.remaining() > 5
+                        )
+                    except ReviewModelError:
+                        parent_has_budget = False
+                    if parent_has_budget:
+                        return failure(
+                            "search_and_pick",
+                            ErrorCode.UPSTREAM_TIMEOUT,
+                            "地点搜索次数已达本轮上限，请基于已有结果向用户说明已尝试的范围和出行方式，并给出建议。",
+                            details={"reason": "SEARCH_BUDGET_EXHAUSTED"},
+                        )
                 return failure("search_and_pick", ErrorCode.UPSTREAM_TIMEOUT, "搜索已达到调用上限。",
                                details={"reason": exc.code})
             if not exc.allows_evidence_fallback or not task.candidates:
@@ -275,8 +301,18 @@ class ReviewRuntime:
         if not refs and task.candidates:
             refs = list(task.candidates)[: request.candidate_count]
         if not refs:
-            return failure("search_and_pick", ErrorCode.NOT_FOUND, "没有找到符合步行可达条件的候选地点。",
-                           details={"reason": "INSUFFICIENT_EVIDENCE"})
+            spec = TRAVEL_MODE_SPECS[request.travel_mode]
+            hint = (
+                "可尝试将 travel_mode 切换为 transit（公交，最大15公里）或 drive（打车，最大20公里）并适当放大 radius_meters，或更换锚点/关键词。"
+                if request.travel_mode == "walk"
+                else "可尝试切换出行方式（transit/drive）、增大搜索半径或更换区域/关键词。"
+            )
+            return failure(
+                "search_and_pick",
+                ErrorCode.NOT_FOUND,
+                f"在{spec['label']}可达范围内（约{spec['fallback_minutes']}分钟内、半径{request.radius_meters}米）没有找到符合条件的候选地点。",
+                details={"reason": "INSUFFICIENT_EVIDENCE", "hint": hint},
+            )
         if intent:
             self.completed_search_tasks.add(intent[0])
         return self.record_search(task, refs)
@@ -284,16 +320,27 @@ class ReviewRuntime:
     def record_search(self, task: NearbySearch, refs: list[str]) -> dict:
         run, ledger = self.run, self.ledger
         request = task.request
+        spec = TRAVEL_MODE_SPECS[request.travel_mode]
+        strict_min = spec["strict_minutes"]
+        fallback_min = spec["fallback_minutes"]
+        label = spec["label"]
+        exceeded = any(
+            (task.candidates[ref].get("travel_minutes") or task.candidates[ref].get("walk_minutes") or 0) > strict_min
+            for ref in refs
+        )
         block = {
             "kind": "candidates",
             "city": request.city,
+            "travel_mode": request.travel_mode,
             "radius_meters": request.radius_meters,
             "requested_count": request.candidate_count,
             "category": request.category,
             "anchor_item_id": request.anchor_item_id,
             "candidates": [task.candidates[ref] for ref in refs],
-            "warnings": (["15分钟步行范围内无候选，已放宽至25分钟；以下为实际步行耗时。"]
-                         if any(task.candidates[ref]["walk_minutes"] > 15 for ref in refs) else []),
+            "warnings": (
+                [f"{strict_min}分钟{label}范围内无候选，已放宽至{fallback_min}分钟；以下为实际{label}耗时。"]
+                if exceeded else []
+            ),
         }
         ledger.candidate_groups.update(dict.fromkeys(refs, block))
         ledger.map_sources.update({ref: task.sources[ref] for ref in refs})
@@ -309,6 +356,8 @@ class ReviewRuntime:
     async def _collect_search_refs(self, registry, task: NearbySearch, messages: list[dict]) -> list[str]:
         adapter, run, context = self.adapter, self.run, self.context
         for attempt in range(2):
+            if attempt and run.budget._role_rounds["search"] > 6:
+                break
             answer = await run_agent(
                 adapter,
                 "search",
@@ -320,6 +369,7 @@ class ReviewRuntime:
                 required_tool="search_review_places" if attempt and not task.candidates else None,
                 final_only=bool(attempt and task.candidates),
                 tool_events=run.tool_events,
+                isolate_tool_retry=False,
             )
             result = Delivery.model_validate_json(answer.content)
             refs = result.refs

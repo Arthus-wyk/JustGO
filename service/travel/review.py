@@ -4,6 +4,7 @@ from agent.planning.planner import run_planning_action
 from service.storage import planning_jobs, review_checkpoints, review_undo
 from service.storage.travel_db import get_plan
 from service.travel.itinerary_audit import audit_plan
+from service.travel.memory_audit import manual_edit_logging_enabled, record_manual_edit
 from service.travel.planning import REVIEW_EDIT_STAGES, update_legacy_activity_details, validate_budget
 from service.utils.model_client import validate_model
 from service.utils.replay_hooks import review_commit_interceptor
@@ -80,7 +81,8 @@ def commit_review_preview(key: review_checkpoints.ReviewCommitKey, action: str, 
 
 
 def commit_review_changes(key: review_checkpoints.ReviewCommitKey, action: str, payload: dict,
-                          updated: dict, response: dict, *, intent: review_undo.EditIntent | None = None) -> tuple[dict, dict]:
+                          updated: dict, response: dict, *, intent: review_undo.EditIntent | None = None,
+                          original: dict | None = None) -> tuple[dict, dict]:
     """直接修改工具使用事务内读回快照，避免更新版本时混入其他并发写入。"""
     interceptor = review_commit_interceptor.get()
     if interceptor is not None:
@@ -93,6 +95,10 @@ def commit_review_changes(key: review_checkpoints.ReviewCommitKey, action: str, 
                                                                  budget_only=_budget_only(action, payload), intent=intent)
     if saved is None or planning_jobs.fingerprint(saved) != receipt["plan_version"]:
         raise planning_jobs.PlanConflict("已保存的行程又发生变化，请重新读取。")
+    if original is not None and interceptor is None:
+        ref = (receipt.get("undo_card") or {}).get("action_id") or key.draft_id
+        record_manual_edit(key.actor_id, key.plan_id, original, saved, source="review_assistant", action=action,
+                           operations=payload.get("operations"), commit_ref=ref, event_id=key.draft_id)
     return receipt, saved
 
 
@@ -110,14 +116,23 @@ def save_review_action(plan: dict, action: str, payload: dict, *, require_accept
     plan_id = plan["plan_id"]
     if intent:
         saved, card = review_undo.save(plan_id, intent, outcome["plan"])
+        ref = card["action_id"] if card else None
+        record_manual_edit(intent.actor_id, plan_id, plan, saved, source="review_ui", action=action,
+                           operations=payload.get("operations"), commit_ref=ref, event_id=ref)
         return {**outcome, "plan": saved, "audit": audit_plan(saved), "undo_card": card}
+    options = {}
     if _budget_only(action, payload):
-        planning_jobs.save_review_changes(plan_id, plan, outcome["plan"], budget_only=True)
+        options["budget_only"] = True
     elif action == "review_changes" and outcome["plan"] == plan:
-        planning_jobs.save_review_changes(plan_id, plan, outcome["plan"], skip_unchanged=True)
-    else:
-        planning_jobs.save_review_changes(plan_id, plan, outcome["plan"])
-    saved, error = get_plan(plan_id)
+        options["skip_unchanged"] = True
+    if manual_edit_logging_enabled():
+        options["return_snapshot"] = True
+    saved = planning_jobs.save_review_changes(plan_id, plan, outcome["plan"], **options)
+    error = None
+    if not options.get("return_snapshot"):
+        saved, error = get_plan(plan_id)
     if error or saved is None:
         raise RuntimeError("修改已保存，但读取结果失败，请重新读取核实")
+    record_manual_edit("local", plan_id, plan, saved, source="review_ui", action=action,
+                       operations=payload.get("operations"))
     return {**outcome, "plan": saved}

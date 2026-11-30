@@ -17,6 +17,7 @@ from agent.planning.implementations.itinerary_nodes import after_itinerary
 from agent.planning.runtime.context import generation_job_id
 from agent.planning.planner import run_planning_action
 from service.travel.guide import GuideNeedsInput
+from service.travel import memory_retrieval
 from service.storage import planning_jobs as store
 from service.storage.travel_db import compact_routes
 from service.xhs_sign.xhs_service import XHSCookieExpiredError
@@ -69,19 +70,21 @@ def _record_job_outcome(observation, status, lease):
     observation.update(metadata=metadata, **({"level": "ERROR"} if status == "failed" else {}))
 
 
-def execute_job(plan_id, job_id, plan, payload, *, retry=False, lease=None, _observation=None):
+def execute_job(plan_id, job_id, plan, payload, *, retry=False, lease=None, memory_actor_id=None, _observation=None):
     """在租约内运行生成图并保存检查点，原子提交后再安排可选的后台补图。"""
     from agent.planning.runtime.xhs_graph import XHS_STAGES, next_xhs_stage, run_xhs_generation
     from service.config import get_env_or_dotenv
 
     mode = payload.get("mode", "manual")
     lease_arg = {"lease": lease} if lease is not None else {}
+    if lease is not None:
+        memory_actor_id = lease.get("memory_actor_id")
     def check_emergency_stop():
         if mode == "xhs_auto" and get_env_or_dotenv("TRAVEL_XHS_GENERATION", "off") == "abort":
             raise RuntimeError("小红书自动生成已紧急暂停")
 
     logger.info("started plan_id=%s job_id=%s", plan_id, job_id)
-    digest = store.fingerprint({"plan": plan, "payload": payload})
+    digest = store.generation_input_hash(plan, payload, memory_actor_id)
     def progress(stage, state):
         check_emergency_stop()
         following = next_xhs_stage(stage, state) if mode == "xhs_auto" else next_stage(stage, state)
@@ -123,8 +126,24 @@ def execute_job(plan_id, job_id, plan, payload, *, retry=False, lease=None, _obs
                 if _observation is not None:
                     _observation.update(metadata={"checkpoint_id": plan_id})
         entry = XHS_STAGES[0] if mode == "xhs_auto" else "coordinator"
+        fresh_start = resume is None
         initial_stage = resume.get("resume_stage") if resume and resume.get("resume_stage") != "done" else entry
         store.update_job(plan_id, job_id, "running", initial_stage, **lease_arg)
+        if fresh_start and memory_actor_id is not None and memory_retrieval.memory_read_enabled():
+            read_plan = plan
+            if mode == "xhs_auto" and payload.get("hotel_strategy") in {"single", "multi"}:
+                read_plan = {**plan, "planning": {**(plan.get("planning") or {}),
+                                                  "hotel_strategy": payload["hotel_strategy"]}}
+            memory = memory_retrieval.read_planning_memory(memory_actor_id, read_plan)
+            if _observation is not None:
+                _observation.update(metadata={"memory": memory.metadata()})
+            # Persist the selected data before the first graph node so takeover never reselects it.
+            resume = {"plan": plan, "payload": {}, "trace": [], "action": "generate_from_guide",
+                      "resume_stage": entry, "schema_version": CHECKPOINT_SCHEMA_VERSION,
+                      "generation_mode": mode, "memory_snapshot": memory.preferences}
+            store.save_checkpoint(plan_id, digest, resume,
+                                  **({"job_id": job_id, "lease": lease} if lease is not None else {}))
+            resume["payload"] = payload
         token = generation_job_id.set(job_id)
         try:
             def run_graph(on_progress):
@@ -135,7 +154,7 @@ def execute_job(plan_id, job_id, plan, payload, *, retry=False, lease=None, _obs
 
             import os
             record_dir_raw = os.getenv("TRAVEL_REPLAY_RECORD_DIR", "").strip()
-            if record_dir_raw and resume is None:
+            if record_dir_raw and fresh_start:
                 from pathlib import Path as _Path
                 from evals.recorder import CassetteRecorder, save_recorded_cassette
                 from service.utils.replay_hooks import activate_replay_hooks

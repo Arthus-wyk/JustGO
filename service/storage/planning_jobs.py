@@ -27,6 +27,13 @@ def fingerprint(plan):
     return sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def generation_input_hash(plan, payload, memory_actor_id=None):
+    inputs = {"plan": plan, "payload": payload}
+    if memory_actor_id is not None:
+        inputs["memory_actor_id"] = memory_actor_id
+    return fingerprint(inputs)
+
+
 class PlanConflict(ValueError):
     pass
 
@@ -72,9 +79,16 @@ def ensure_jobs():
             plan_json LONGTEXT NOT NULL, payload_json LONGTEXT NOT NULL,
             retry_requested BOOLEAN NOT NULL, worker_id CHAR(32) NULL,
             lease_version BIGINT NOT NULL DEFAULT 0, lease_expires_at DATETIME NULL,
-            trace_context TEXT NULL,
+            trace_context TEXT NULL, memory_actor_id VARCHAR(128) NULL,
             INDEX idx_lease_expiry (lease_expires_at)
         ) CHARACTER SET utf8mb4""")
+        cur.execute("SHOW COLUMNS FROM planning_job_leases LIKE 'memory_actor_id'")
+        if cur.fetchone() is None:
+            try:
+                cur.execute("ALTER TABLE planning_job_leases ADD COLUMN memory_actor_id VARCHAR(128) NULL")
+            except Exception as exc:
+                if not exc.args or exc.args[0] != 1060:
+                    raise
         try:
             cur.execute("SHOW COLUMNS FROM planning_job_leases LIKE 'trace_context'")
             if cur.fetchone() is None:
@@ -164,7 +178,7 @@ def read_job(plan_id):
         return row
 
 
-def create_job(plan_id, payload, *, retry=False):
+def create_job(plan_id, payload, *, retry=False, memory_actor_id=None):
     ensure_jobs()
     with transaction() as conn, conn.cursor() as cur:
         cur.execute("SELECT * FROM travel_plans WHERE plan_id=%s FOR UPDATE", (plan_id,))
@@ -181,7 +195,7 @@ def create_job(plan_id, payload, *, retry=False):
             saved_request = previous.get("auto_request_json")
             if saved_request:
                 payload = json.loads(saved_request)
-        digest = fingerprint({"plan": plan, "payload": payload})
+        digest = generation_input_hash(plan, payload, memory_actor_id)
         if previous and previous["status"] in {"queued", "running"}:
             if previous["input_hash"] != digest:
                 raise ValueError("该行程正在生成，请等待当前任务结束后重新提交")
@@ -201,12 +215,13 @@ def create_job(plan_id, payload, *, retry=False):
                     (plan_id, job_id, digest, mode,
                      json.dumps(payload, ensure_ascii=False) if mode == "xhs_auto" else None))
         cur.execute("""INSERT INTO planning_job_leases
-            (plan_id,job_id,plan_json,payload_json,retry_requested,worker_id,lease_version,lease_expires_at)
-            VALUES (%s,%s,%s,%s,%s,NULL,0,NULL) ON DUPLICATE KEY UPDATE
+            (plan_id,job_id,plan_json,payload_json,retry_requested,worker_id,lease_version,lease_expires_at,memory_actor_id)
+            VALUES (%s,%s,%s,%s,%s,NULL,0,NULL,%s) ON DUPLICATE KEY UPDATE
             job_id=VALUES(job_id),plan_json=VALUES(plan_json),payload_json=VALUES(payload_json),
-            retry_requested=VALUES(retry_requested),worker_id=NULL,lease_version=0,lease_expires_at=NULL""",
+            retry_requested=VALUES(retry_requested),worker_id=NULL,lease_version=0,lease_expires_at=NULL,
+            memory_actor_id=VALUES(memory_actor_id)""",
             (plan_id, job_id, json.dumps(plan, ensure_ascii=False, default=str),
-             json.dumps(payload, ensure_ascii=False), retry))
+             json.dumps(payload, ensure_ascii=False), retry, memory_actor_id))
         _save_trace_context(cur, plan_id, job_id)
         return job_id, plan
 
@@ -289,6 +304,7 @@ def claim_job(worker_id, lease_seconds=30):
         return {'plan_id': row['plan_id'], 'job_id': row['job_id'], 'worker_id': worker_id,
                 'lease_version': version, 'plan': json.loads(row['plan_json']),
                 'payload': json.loads(row['payload_json']), 'retry': bool(row['retry_requested']),
+                'memory_actor_id': row.get('memory_actor_id'),
                 'trace_context': carrier, 'trace_queued_at': queued_at}
 
 
@@ -317,7 +333,7 @@ def write_review_changes(cursor, plan_id: str, result: dict, *, budget_only: boo
 
 
 def save_review_changes(plan_id, original, result, *, budget_only: bool = False, skip_unchanged: bool = False,
-                        checkpoint_id=None, response=None):
+                        checkpoint_id=None, response=None, return_snapshot: bool = False):
     """保存审核结果，续跑写入同时完成断点，避免重复提交。"""
     with transaction() as conn, conn.cursor() as cur:
         cur.execute('SELECT * FROM travel_plans WHERE plan_id=%s FOR UPDATE', (plan_id,))
@@ -327,11 +343,12 @@ def save_review_changes(plan_id, original, result, *, budget_only: bool = False,
             raise PlanConflict('行程已在其他页面修改，请重新读取后保存')
         if checkpoint_id is None and (budget_only and current["budget"] == result["budget"]
                                       or skip_unchanged and current == result):
-            return
+            return current if return_snapshot else None
         write_review_changes(cur, plan_id, result, budget_only=budget_only)
-        if checkpoint_id is not None:
+        if checkpoint_id is not None or return_snapshot:
             cur.execute("SELECT * FROM travel_plans WHERE plan_id=%s", (plan_id,))
             saved = row_to_plan(cur.fetchone())
+        if checkpoint_id is not None:
             response = {**response, "plan": saved, "plan_version": fingerprint(saved)}
             cur.execute("""UPDATE review_checkpoints SET status='completed', state_json=%s
                            WHERE checkpoint_id=%s AND status='running'""",
@@ -339,3 +356,5 @@ def save_review_changes(plan_id, original, result, *, budget_only: bool = False,
             if cur.rowcount != 1:
                 raise PlanConflict("本次选择已失效，请检查行程后重试")
             return response
+        if return_snapshot:
+            return saved

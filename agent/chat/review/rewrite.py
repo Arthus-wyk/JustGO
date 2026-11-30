@@ -10,6 +10,7 @@ from agent.chat.review.model_adapter import ModelAdapter, RunBudget
 from agent.tools.context import ToolContext
 from agent.tools.registry import ToolRegistry
 from agent.tools.schemas.inputs import ToolInput
+from service.travel.memory import build_working_memory
 from service.utils.replay_hooks import review_rewrite_interceptor
 
 
@@ -29,7 +30,11 @@ class SubTaskIntent(ToolInput):
     query: str | None = Field(
         default=None, description="纯净地图搜索关键词（如'餐厅'、'牛肉面'），去掉'附近/找一家'等口语"
     )
-    radius_meters: int | None = Field(default=None, ge=100, le=3000, description="用户明确指定的搜索半径（米）")
+    radius_meters: int | None = Field(default=None, ge=100, le=20000, description="用户明确指定或需要放大的搜索半径（米）")
+    travel_mode: Literal["walk", "transit", "drive"] | None = Field(
+        default=None,
+        description="出行方式：walk=步行，transit=公交地铁，drive=打车/驾车；用户要求扩大范围、不限附近、坐公交或打车时填写 transit 或 drive",
+    )
     candidate_count: int | None = Field(default=None, ge=1, le=8, description="期望候选数量，默认不填")
     preferred_keywords: list[str] = Field(default_factory=list, description="正向餐饮/地点偏好词")
     excluded_keywords: list[str] = Field(default_factory=list, description="反向排除词（如不要辣/不要牛肉面）")
@@ -64,17 +69,13 @@ async def rewrite_user_intent(
     """使用 LLM 对用户对话进行指代消解与子任务拆分。"""
     import json
 
-    itinerary_brief = [
-        {"day": item.get("day"), "item_id": item.get("item_id"), "title": item.get("title"), "category": item.get("category")}
-        for item in plan.get("itinerary", ())
-        if item.get("category") != "home_anchor"
-    ]
+    working_memory = build_working_memory(plan)
     messages = [
         {"role": "system", "content": REWRITE_PROMPT},
         {
             "role": "system",
             "content": json.dumps(
-                {"destination": plan.get("destination"), "itinerary": itinerary_brief},
+                {"destination": working_memory["trip"]["destination"], "itinerary": working_memory["anchors"]},
                 ensure_ascii=False,
             ),
         },

@@ -22,9 +22,12 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from agent.tools.schemas.inputs import ToolInput
+
+TravelMode = Literal["walk", "transit", "drive"]
+_TRAVEL_MODE_MAX_RADIUS = {"walk": 3000, "transit": 15000, "drive": 20000}
 
 
 class VersionedInput(ToolInput):
@@ -167,17 +170,31 @@ class SearchInput(VersionedInput):
     【设计与防幻觉约束】
     - anchor_item_id: 周边检索的物理锚点地点 ID，必须在当前行程中且具备真实经纬度；
     - city: 检索所在的目标城市，后端会核验锚点与该城市的一致性；
-    - category: 强约束为 'food'（餐饮）、'attraction'（景点）、'hotel'（住宿）三种法定品类之一；
-    - query: 经过脱敏后的纯净关键词（如具体菜系“纯素”、“牛肉面”），禁止包含“附近”、“推荐”等口语噪声；
-    - radius_meters: 搜索半径，下限 100 米，上限 3000 米，默认 1000 米；
-    - candidate_count: 期望返回的候选数量，最少 1 个，最多 8 个（默认 4 个）；
+    - category: 标识目标行程归类（'food'、'attraction'、'hotel'），底层地图检索不再按高德分类前缀硬过滤；
+    - query: 经过脱敏后的纯净关键词（如“酒吧”、“咖啡馆”、“牛肉面”），禁止包含“附近”、“推荐”等口语噪声；
+    - travel_mode: 出行方式，支持 'walk'（步行，默认，半径 <= 3000m）、'transit'（公交地铁，半径 <= 15000m）、'drive'（打车/驾车，半径 <= 20000m）；
+    - radius_meters: 搜索半径，下限 100 米，上限随出行方式放宽（步行 3000 米 / 公交 15000 米 / 打车 20000 米）；
+    - candidate_count: 期望返回的候选数量，最少 1 个，最多 8 个（默认 4 个）。
     """
     anchor_item_id: str = Field(min_length=1, max_length=191)
     city: str = Field(min_length=1, max_length=32)
     category: Literal["food", "attraction", "hotel"]
-    query: str = Field(default="", max_length=100, description="Optional public keywords such as cuisine or cuisine style.")
-    radius_meters: int = Field(default=1000, ge=100, le=3000)
+    query: str = Field(default="", max_length=100, description="Optional public keywords such as cuisine or venue type.")
+    travel_mode: TravelMode = Field(
+        default="walk",
+        description="Travel mode for reachability check: walk (<=3000m), transit (<=15000m), or drive (<=20000m).",
+    )
+    radius_meters: int = Field(default=1000, ge=100, le=20000)
     candidate_count: int = Field(default=4, ge=1, le=8)
+
+    @model_validator(mode="after")
+    def _validate_radius_for_mode(self) -> "SearchInput":
+        limit = _TRAVEL_MODE_MAX_RADIUS[self.travel_mode]
+        if self.radius_meters > limit:
+            raise ValueError(
+                f"{self.travel_mode} 模式搜索半径上限为 {limit} 米；更大范围请将 travel_mode 设为 transit（公交）或 drive（打车）。"
+            )
+        return self
 
 
 class SearchQuery(VersionedInput):

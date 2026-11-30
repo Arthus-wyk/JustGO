@@ -9,6 +9,7 @@ _SECRET_VALUE = re.compile(r"(?i)(bearer\s+|(?:api[_-]?key|(?:access[_-]?|refres
 _SECRET_CONFIG = re.compile(r"(?:^|_)(?:api_?key|password|passwd|secret(?:_key)?|(?:access|refresh|auth)_?token|cookie|authorization|credentials?)$", re.I)
 # 避免环境变量中的极短占位符（如 TEST_TOKEN=1）触发全局子串误替换，破坏模型名或普通文本。
 _MIN_SECRET_VALUE_LENGTH = 6
+_PRIVATE_MEMORY_KEYS = {"user_preferences", "memory_snapshot", "session_summary"}
 
 
 def configured_secrets(dotenv_path: Path | None = None) -> tuple[str, ...]:
@@ -37,7 +38,8 @@ def sanitize(value, *, capture_content: bool, max_length: int, secret_values=(),
     if _depth > 20:
         return "[DEPTH LIMIT]"
     if isinstance(value, dict):
-        return {_redact_secrets(str(key), secret_values): "[REDACTED]" if _SECRET_KEY.search(str(key)) else
+        return {_redact_secrets(str(key), secret_values): "[REDACTED]"
+                if _SECRET_KEY.search(str(key)) or key in _PRIVATE_MEMORY_KEYS else
                 sanitize(item, capture_content=capture_content, max_length=max_length, secret_values=secret_values, _depth=_depth + 1)
                 for key, item in value.items()}
     if isinstance(value, (list, tuple)):

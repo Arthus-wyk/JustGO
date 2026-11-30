@@ -14,6 +14,7 @@ from time import perf_counter
 current_run = ContextVar("travel_log_run", default=None)
 logger = logging.getLogger(__name__)
 SECRET_KEY = re.compile(r"^(key|authorization|proxy.authorization|.*api[_-]?key|.*token|.*password|.*secret|cookie|set-cookie)$", re.I)
+PRIVATE_MEMORY_KEYS = {"user_preferences", "memory_snapshot", "session_summary"}
 SECRET_TEXT = re.compile(
     r"((?:Bearer|Basic)\s+)[^\s\"',;]+|((?:[\w-]*(?:api[_-]?key|token|password|secret)|authorization|cookie)[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|(?:Bearer|Basic)\s+[^\s\"'&,;}]+|[^\s\"'&,;}]+)",
     re.I,
@@ -22,7 +23,8 @@ SECRET_TEXT = re.compile(
 
 def redact(value):
     if isinstance(value, dict):
-        return {key: "[REDACTED]" if SECRET_KEY.match(str(key)) else redact(item) for key, item in value.items()}
+        return {key: "[REDACTED]" if SECRET_KEY.match(str(key)) or key in PRIVATE_MEMORY_KEYS else redact(item)
+                for key, item in value.items()}
     if isinstance(value, list):
         return [redact(item) for item in value]
     if isinstance(value, str):

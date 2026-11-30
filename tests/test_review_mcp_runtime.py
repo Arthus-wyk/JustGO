@@ -15,10 +15,10 @@ from service.storage.planning_jobs import fingerprint
 
 
 class ReviewMcpRuntimeTest(unittest.IsolatedAsyncioTestCase):
-    def runtime(self, *, actor="owner"):
+    def runtime(self, *, actor="owner", stage="review"):
         from agent.chat.review.runtime import ReviewRun, ReviewRuntime
         plan = {"plan_id": "plan", "destination": "杭州", "budget": 5000, "currency": "CNY",
-                "planning": {"stage": "review", "guide_days": [{"day": 1, "text": "已导入攻略"}]}, "itinerary": [
+                "planning": {"stage": stage, "guide_days": [{"day": 1, "text": "已导入攻略"}]}, "itinerary": [
                     {"day": 1, "item_id": "anchor", "title": "景点", "category": "attraction",
                      "place": {"longitude": 120.1, "latitude": 30.2, "cityname": "杭州市"}}]}
         run = ReviewRun(fingerprint(plan), messages=["查预算"])
@@ -282,6 +282,29 @@ class ReviewMcpRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(candidate.get("selectable", False))
         self.assertTrue(candidate["warnings"])
         self.assertNotIn(ref, runtime.ledger.map_sources)
+
+    async def test_parent_edit_tool_registered_for_review_and_confirmed_only(self):
+        from agent.chat.review.catalog import review_tool_session
+        from agent.chat.review.edit_tools import AppliedReview
+
+        for stage in ("review", "confirmed"):
+            runtime = self.runtime(stage=stage)
+            updated = deepcopy(runtime.plan)
+            updated["budget"] = 5800
+            applied = AppliedReview("commit", fingerprint(updated), (), "review_changes", [], [], updated)
+            async with review_tool_session(runtime, "parent") as registry:
+                self.assertIn("apply_review_changes", registry.names)
+                with patch("agent.chat.review.edit_tools._prepare_review_changes", return_value=None), \
+                     patch("agent.chat.review.edit_tools._commit_review_changes", return_value=applied):
+                    result = await self.call(registry, "apply_review_changes", {
+                        "plan_version": runtime.run.version,
+                        "operations": [{"action": "update_budget", "budget": 5800}],
+                    })
+                self.assertTrue(result.success, f"stage={stage}: {result}")
+
+        non_editable = self.runtime(stage="activities")
+        async with review_tool_session(non_editable, "parent") as registry:
+            self.assertNotIn("apply_review_changes", registry.names)
 
 
 if __name__ == "__main__":

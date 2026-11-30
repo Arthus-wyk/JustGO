@@ -84,12 +84,21 @@ def _require_local_log_request(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Runtime logs are available only on localhost.")
 
 
-def _require_local_review(request: Request) -> None:
+def _is_local_review_request(request: Request | None) -> bool:
     local_hosts = {"127.0.0.1", "localhost", "::1"}
+    if request is None:
+        return False
     origin = request.headers.get("origin")
-    if (not request.client or request.client.host not in local_hosts or request.url.hostname not in local_hosts
-            or any(name == "forwarded" or name.startswith("x-forwarded-") for name in request.headers)
-            or (origin and urlsplit(origin).hostname not in local_hosts)):
+    try:
+        return bool(request.client and request.client.host in local_hosts and request.url.hostname in local_hosts
+                    and not any(name == "forwarded" or name.startswith("x-forwarded-") for name in request.headers)
+                    and (not origin or urlsplit(origin).hostname in local_hosts))
+    except ValueError:
+        return False
+
+
+def _require_local_review(request: Request) -> None:
+    if not _is_local_review_request(request):
         raise HTTPException(status_code=403, detail="路线助手仅供本机开发联调。")
 
 
@@ -260,6 +269,16 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
 
+    @app.get("/api/plans/{plan_id}/planning/assistant/history")
+    async def review_assistant_history(plan_id: str, request: Request, conversation_id: Identifier | None = None):
+        if review is None:
+            raise HTTPException(status_code=404, detail="路线助手暂未开放。")
+        _require_local_review(request)
+        try:
+            return await review.history("local", plan_id, conversation_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
     @app.post("/api/plans/{plan_id}/planning/assistant/draft")
     async def review_draft(plan_id: str, request: Request, payload: DraftDecision):
         """接收用户对已有草稿的决策。提交内容由会话取回，HTTP 请求只传草稿引用。"""
@@ -409,7 +428,8 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
         return {"models": AVAILABLE_MODELS, "default": AVAILABLE_MODELS[0]}
 
     @app.post("/api/plans/{plan_id}/generation")
-    def generate_from_guide(plan_id: str, payload: dict = Body(...), retry: bool = False):
+    def generate_from_guide(plan_id: str, payload: dict = Body(...), retry: bool = False,
+                            request: Request = None):
         from service.config import get_env_or_dotenv
 
         mode = payload.get("mode", "manual")
@@ -433,8 +453,11 @@ def create_app(server_file: Path, model: str = AVAILABLE_MODELS[0], *, review_en
             if "model" in payload:
                 validate_model(payload["model"])
             # 显式 manual 和旧客户端省略 mode 的请求共用原任务指纹。
-            payload = {key: value for key, value in payload.items() if key != "mode"}
-        job_id, created_plan = planning_jobs.create_job(plan_id, payload, retry=retry)
+            payload = {key: value for key, value in payload.items() if key not in {"mode", "actor_id", "memory_actor_id"}}
+        # Current Review preferences belong to the same loopback-only scope as their source.
+        local_scope = ({"memory_actor_id": "local"} if review is not None and _is_local_review_request(request)
+                       and get_env_or_dotenv("TRAVEL_MEMORY_READ_ENABLED", "0") == "1" else {})
+        job_id, created_plan = planning_jobs.create_job(plan_id, payload, retry=retry, **local_scope)
         if created_plan is not None:
             generation_queue.notify_worker()
         return {"success": True, "job_id": job_id}

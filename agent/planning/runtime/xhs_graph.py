@@ -26,6 +26,7 @@ XHS_STAGES = (
 class XhsState(TypedDict, total=False):
     plan: dict
     payload: dict
+    memory_snapshot: list[dict[str, str]]
     trace: list[str]
     resume_stage: str
     trip_days: int

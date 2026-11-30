@@ -12,16 +12,50 @@ class OfflineReviewStore:
         self._lock = Lock()
         self._runs = {}
         self._turns = {}
+        self._summaries = {}
+        self._last_id = 0
 
     def find_reply(self, key, message_id):
         with self._lock:
             turn = self._turns.get(key, {}).get(message_id)
             return deepcopy(turn[:2]) if turn else None
 
-    def recent(self, key, limit=8):
+    def recent(self, key, limit=8, after_id=0, *, oldest=False):
         with self._lock:
-            turns = list(self._turns.get(key, {}).values())
-            return deepcopy([turn[2] for turn in turns[-limit:]]) if limit else []
+            turns = [turn[2] for turn in self._turns.get(key, {}).values() if turn[2][-1] > after_id]
+            if limit is not None:
+                turns = (turns[:limit] if oldest else turns[-limit:]) if limit else []
+            return deepcopy(turns)
+
+    def list_turns(self, key, limit=50):
+        with self._lock:
+            entries = list(self._turns.get(key, {}).items())[-limit:] if limit else []
+            return [{"id": message_id, "text": turn[2][0], "reply": deepcopy(turn[1])}
+                    for message_id, turn in entries]
+
+    def latest_conversation_id(self, actor_id, plan_id):
+        with self._lock:
+            best_cid, best_id = None, -1
+            for (actor, pid, cid), turns in self._turns.items():
+                if actor == actor_id and pid == plan_id and turns:
+                    last_turn_id = max(turn[2][-1] for turn in turns.values())
+                    if last_turn_id > best_id:
+                        best_cid, best_id = cid, last_turn_id
+            if best_cid is not None:
+                return best_cid
+            for actor, pid, cid in self._runs:
+                if actor == actor_id and pid == plan_id:
+                    return cid
+            return None
+
+    def get_summary(self, key):
+        with self._lock:
+            return deepcopy(self._summaries.get(key))
+
+    def upsert_summary(self, key, up_to_turn_id, summary):
+        with self._lock:
+            if up_to_turn_id > self._summaries.get(key, (0, {}))[0]:
+                self._summaries[key] = (up_to_turn_id, deepcopy(summary))
 
     def start(self, key, run_id, lease_token, version, request_id, digest):
         with self._lock:
@@ -53,7 +87,9 @@ class OfflineReviewStore:
             if state['request_id'] in turns:
                 raise ReviewRunConflict()
             self._save(key, lease_token, expires, reply, state)
-            turns[state['request_id']] = deepcopy((state['digest'], reply, (user_text, str(reply.get('message') or ''), context)))
+            self._last_id += 1
+            turns[state['request_id']] = deepcopy(
+                (state['digest'], reply, (user_text, str(reply.get('message') or ''), context, self._last_id)))
 
     def get(self, key):
         with self._lock:

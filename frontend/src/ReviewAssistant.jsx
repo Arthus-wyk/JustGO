@@ -1,72 +1,379 @@
-import React, { useEffect, useId, useRef, useState } from "react";
-import { ArrowUp, Clock3, Compass, Route, Wallet, X } from "lucide-react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock3,
+  Compass,
+  Route,
+  Wallet,
+  X,
+} from "lucide-react";
 import { sheetRouteModes } from "./sheetRoutes.js";
 import { apiUrl } from "./apiUrl.js";
 import ReviewQuestion from "./ReviewQuestion.jsx";
+import {
+  isLongNarrativeMessage,
+  mergeRestoredTurns,
+  mergeStatusTurn,
+  parseAssistantMessage,
+  parseInlineTokens,
+} from "./reviewMessageFormat.js";
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 
-function conversationKey(planId) {
-  const storageKey = `review-assistant:${planId}`;
-  const value = newId();
+function storageKeyFor(planId) {
+  return `review-assistant:${planId}`;
+}
+
+function readConversationId(planId) {
+  const key = storageKeyFor(planId);
   try {
-    const existing = sessionStorage.getItem(storageKey);
-    if (existing) return existing;
-    sessionStorage.setItem(storageKey, value);
+    const persisted = localStorage.getItem(key);
+    if (persisted) return persisted;
+    const legacy = sessionStorage.getItem(key);
+    if (legacy) {
+      localStorage.setItem(key, legacy);
+      return legacy;
+    }
+    const created = newId();
+    localStorage.setItem(key, created);
+    return created;
   } catch {
-    // The editor still works when browser storage is unavailable.
+    try {
+      const legacy = sessionStorage.getItem(key);
+      if (legacy) return legacy;
+      const created = newId();
+      sessionStorage.setItem(key, created);
+      return created;
+    } catch {
+      return newId();
+    }
   }
-  return value;
+}
+
+function saveConversationId(planId, value) {
+  const key = storageKeyFor(planId);
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage write errors in restricted browsing contexts.
+  }
+  try {
+    sessionStorage.setItem(key, value);
+  } catch {
+    // Ignore sessionStorage write errors.
+  }
 }
 
 const taskStatusLabels = {
   done: "已完成", clarify: "待补充", preview: "待确认", failed: "未完成",
 };
 
-function ReviewBlock({ block, onEdit, onSelect, onDecision, canConfirm, canCancel }) {
-  if (block.kind === "question") return <p>{block.title}</p>;
-  if (block.kind === "text") return <p>{block.text}</p>;
-  if (block.kind === "budget") return <p>总预算 {block.budget} {block.currency}
-    {block.estimated_total != null && ` · 预计费用 ${block.estimated_total} ${block.currency}`}</p>;
-  if (block.kind === "guide") return <div><strong>第 {block.day} 天攻略原文</strong><p>{block.text}</p></div>;
-  if (block.kind === "audit") return <div>
-    <strong>审核结果</strong>
-    {block.estimated_total != null && <p>预计费用 {block.estimated_total} {block.currency}
+const travelModeLabels = {
+  walk: "步行",
+  transit: "公交",
+  drive: "打车/驾车",
+};
+
+const commitKindLabels = {
+  add: "加入",
+  remove: "移除",
+  replace: "替换",
+  move: "调序",
+  update: "修改",
+  budget: "预算",
+  route: "交通",
+  schedule: "排程",
+};
+
+const TABLE_PREVIEW_ROWS = 5;
+const SCHEDULE_PREVIEW_ITEMS = 6;
+const CANDIDATES_PREVIEW_COUNT = 3;
+
+function formatRadius(meters) {
+  if (meters == null) return "";
+  return meters >= 1000 && meters % 1000 === 0 ? `${meters / 1000} 公里` : `${meters} 米`;
+}
+
+function InlineText({ text }) {
+  const tokens = parseInlineTokens(text);
+  return tokens.map((token, index) => {
+    if (token.type === "strong") return <strong key={index}>{token.text}</strong>;
+    if (token.type === "code") return <code key={index} className="review-inline-code">{token.text}</code>;
+    return <React.Fragment key={index}>{token.text}</React.Fragment>;
+  });
+}
+
+function MarkdownTableCard({ block }) {
+  const [expanded, setExpanded] = useState(false);
+  const canCollapse = block.rows.length > TABLE_PREVIEW_ROWS;
+  const visibleRows = canCollapse && !expanded ? block.rows.slice(0, TABLE_PREVIEW_ROWS) : block.rows;
+  return <div className="review-table-card">
+    <div className="review-table-scroll">
+      <table className="review-data-table">
+        <thead>
+          <tr>
+            {block.headers.map((header, index) => (
+              <th key={index} style={{ textAlign: block.alignments?.[index] || "left" }}>
+                <InlineText text={header} />
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {visibleRows.map((row, rowIndex) => (
+            <tr key={rowIndex}>
+              {row.map((cell, colIndex) => (
+                <td key={colIndex} style={{ textAlign: block.alignments?.[colIndex] || "left" }}>
+                  <InlineText text={cell} />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    {canCollapse && <button type="button" className="review-collapse-toggle" onClick={() => setExpanded(value => !value)}>
+      {expanded ? <>收起表格<ChevronUp size={14} aria-hidden="true" /></>
+        : <>展开全部 {block.rows.length} 项<ChevronDown size={14} aria-hidden="true" /></>}
+    </button>}
+  </div>;
+}
+
+function ScheduleTimelineCard({ heading, items, routes = [] }) {
+  const [expanded, setExpanded] = useState(false);
+  const canCollapse = items.length > SCHEDULE_PREVIEW_ITEMS;
+  const visibleItems = canCollapse && !expanded ? items.slice(0, SCHEDULE_PREVIEW_ITEMS) : items;
+  const times = items.map(item => item.time_of_day || item.time).filter(Boolean);
+  const timeSpan = times.length >= 2 ? `${times[0]} – ${times[times.length - 1]}` : times[0] || "";
+
+  const routeByPair = new Map();
+  for (const route of routes) {
+    routeByPair.set(`${route.origin_item_id}:${route.destination_item_id}`, route);
+  }
+  const usedPairs = new Set();
+  for (let i = 0; i < items.length - 1; i += 1) {
+    const key = `${items[i].item_id}:${items[i + 1].item_id}`;
+    if (routeByPair.has(key)) usedPairs.add(key);
+  }
+  const extraRoutes = routes.filter(route => !usedPairs.has(`${route.origin_item_id}:${route.destination_item_id}`));
+  const itemTitles = new Map(items.map(item => [item.item_id, item.title]));
+
+  return <section className="review-schedule-card" aria-label={heading || "行程安排"}>
+    <header className="review-schedule-header">
+      <span className="review-schedule-badge">{heading || "行程清单"}</span>
+      <span className="review-schedule-meta">
+        共 {items.length} 站{timeSpan ? ` · ${timeSpan}` : ""}
+      </span>
+    </header>
+    <ol className="review-schedule-list">
+      {visibleItems.map((item, index) => {
+        const timeText = item.time_of_day || item.time || "--:--";
+        const isAnchor = item.duration_minutes === 0;
+        const nextItem = visibleItems[index + 1];
+        const route = nextItem && item.item_id && nextItem.item_id
+          ? routeByPair.get(`${item.item_id}:${nextItem.item_id}`)
+          : null;
+        return <li key={item.item_id || `${timeText}-${index}`} className="review-schedule-row">
+          <div className="review-schedule-stop">
+            <span className="review-schedule-time">{timeText}</span>
+            <span className={`review-schedule-dot${isAnchor ? " is-anchor" : ""}`} aria-hidden="true" />
+            <div className="review-schedule-body">
+              <span className="review-schedule-title"><InlineText text={item.title || ""} /></span>
+              {item.meta && <span className="review-schedule-submeta"><InlineText text={item.meta} /></span>}
+            </div>
+            {item.duration_minutes != null && (
+              <span className={`review-schedule-duration${isAnchor ? " is-zero" : ""}`}>
+                停留 {item.duration_minutes} 分钟
+              </span>
+            )}
+          </div>
+          {route && <div className="review-schedule-transit">
+            <span>
+              {route.travel_mode ? `${sheetRouteModes[route.travel_mode] || route.travel_mode} ` : "通勤 "}
+              {route.duration_minutes != null ? `${route.duration_minutes} 分钟` : "耗时待定"}
+              {route.source === "provisional_estimate" && " · 临时估算"}
+            </span>
+            {route.options?.length > 0 && <small>
+              可选 {route.options.map(option =>
+                (sheetRouteModes[option.mode] || option.mode) + (option.minutes == null ? "" : ` ${option.minutes} 分钟`)).join(" / ")}
+            </small>}
+          </div>}
+        </li>;
+      })}
+    </ol>
+    {extraRoutes.length > 0 && <details className="review-schedule-extra-routes">
+      <summary>其他路段耗时（{extraRoutes.length} 段）</summary>
+      <ul>
+        {extraRoutes.map(route => (
+          <li key={`${route.origin_item_id}:${route.destination_item_id}`}>
+            {itemTitles.get(route.origin_item_id) || "起点"} → {itemTitles.get(route.destination_item_id) || "终点"}
+            {route.duration_minutes != null && ` · ${route.duration_minutes} 分钟`}
+            {route.source === "provisional_estimate" && " · 临时估算"}
+          </li>
+        ))}
+      </ul>
+    </details>}
+    {canCollapse && <button type="button" className="review-collapse-toggle" onClick={() => setExpanded(value => !value)}>
+      {expanded ? <>收起部分日程<ChevronUp size={14} aria-hidden="true" /></>
+        : <>展开全部 {items.length} 站<ChevronDown size={14} aria-hidden="true" /></>}
+    </button>}
+  </section>;
+}
+
+function AssistantMessageText({ text }) {
+  const [expanded, setExpanded] = useState(false);
+  const blocks = useMemo(() => parseAssistantMessage(text), [text]);
+  const collapsible = useMemo(() => isLongNarrativeMessage(blocks, text), [blocks, text]);
+  if (!blocks.length) return null;
+
+  const content = <div className="review-message-rich">
+    {blocks.map((block, index) => {
+      if (block.type === "table") return <MarkdownTableCard key={index} block={block} />;
+      if (block.type === "schedule") return <ScheduleTimelineCard key={index} heading={block.heading} items={block.items} />;
+      if (block.type === "heading") {
+        return <p key={index} className={`review-md-heading level-${block.level}`}><InlineText text={block.text} /></p>;
+      }
+      if (block.type === "quote") {
+        return <blockquote key={index} className="review-md-quote"><InlineText text={block.text} /></blockquote>;
+      }
+      if (block.type === "divider") return <hr key={index} className="review-md-divider" />;
+      if (block.type === "list") {
+        const ListTag = block.ordered ? "ol" : "ul";
+        return <ListTag key={index} className="review-md-list">
+          {block.items.map((item, itemIndex) => <li key={itemIndex}><InlineText text={item} /></li>)}
+        </ListTag>;
+      }
+      return <p key={index} className="review-md-paragraph">
+        {block.text.split("\n").map((line, lineIndex) => (
+          <React.Fragment key={lineIndex}>
+            {lineIndex > 0 && <br />}
+            <InlineText text={line} />
+          </React.Fragment>
+        ))}
+      </p>;
+    })}
+  </div>;
+
+  if (!collapsible) return content;
+  return <div className="review-message-collapsible">
+    <div className={expanded ? "review-message-body is-expanded" : "review-message-body is-collapsed"}>
+      {content}
+    </div>
+    <button type="button" className="review-collapse-toggle" onClick={() => setExpanded(value => !value)}>
+      {expanded ? <>收起长回复<ChevronUp size={14} aria-hidden="true" /></>
+        : <>展开完整回复<ChevronDown size={14} aria-hidden="true" /></>}
+    </button>
+  </div>;
+}
+
+function CommitChangesCard({ block }) {
+  const changes = block.changes || [];
+  if (!changes.length) return null;
+  return <section className="review-commit-card" aria-label="行程变更记录">
+    <header className="review-commit-header">
+      <CheckCircle2 size={15} aria-hidden="true" />
+      <strong>行程已更新</strong>
+      <span className="review-commit-count">{changes.length} 项变更</span>
+    </header>
+    <ul className="review-commit-list">
+      {changes.map((change, index) => {
+        const showBoth = change.before && change.after;
+        const showAfterOnly = !change.before && change.after && change.kind !== "add";
+        const showAddTime = !change.before && change.after && change.kind === "add";
+        return <li key={index} className={`review-commit-item is-${change.kind}`}>
+          <span className={`review-change-badge is-${change.kind}`}>
+            {commitKindLabels[change.kind] || "变更"}
+          </span>
+          <div className="review-commit-detail">
+            <div className="review-commit-summary-row">
+              {change.day != null && <span className="review-change-day">第 {change.day} 天</span>}
+              <span className="review-commit-summary">{change.summary}</span>
+            </div>
+            {showBoth && <div className="review-diff-pill">
+              <span className="review-diff-before">{change.before}</span>
+              <ArrowRight size={12} aria-hidden="true" />
+              <span className="review-diff-after">{change.after}</span>
+            </div>}
+            {showAfterOnly && <div className="review-diff-pill">
+              <span className="review-diff-after">{change.after}</span>
+            </div>}
+            {showAddTime && <div className="review-diff-pill">
+              <span className="review-diff-meta">预计时刻 {change.after}</span>
+            </div>}
+          </div>
+        </li>;
+      })}
+    </ul>
+  </section>;
+}
+
+function CandidatesCard({ block }) {
+  const [expanded, setExpanded] = useState(false);
+  const canCollapse = block.candidates.length > CANDIDATES_PREVIEW_COUNT;
+  const visible = canCollapse && !expanded ? block.candidates.slice(0, CANDIDATES_PREVIEW_COUNT) : block.candidates;
+  return <section className="review-place-cards" aria-label="地点候选">
+    <p className="review-place-cards-meta">
+      {block.city}
+      {block.travel_mode && ` · ${travelModeLabels[block.travel_mode] || block.travel_mode}`}
+      {block.radius_meters != null && ` · 搜索半径 ${formatRadius(block.radius_meters)}`}
+    </p>
+    {visible.map(place => <PlaceCard key={place.place_id} place={place} />)}
+    {canCollapse && <button type="button" className="review-collapse-toggle" onClick={() => setExpanded(value => !value)}>
+      {expanded ? <>收起候选地点<ChevronUp size={14} aria-hidden="true" /></>
+        : <>展开全部 {block.candidates.length} 个候选<ChevronDown size={14} aria-hidden="true" /></>}
+    </button>}
+    {block.warnings?.map(warning => <p key={warning} className="review-card-warning">{warning}</p>)}
+  </section>;
+}
+
+function ReviewBlock({ block, onDecision, canConfirm, canCancel }) {
+  if (block.kind === "question") return <p className="review-inline-question">{block.title}</p>;
+  if (block.kind === "text") return <AssistantMessageText text={block.text} />;
+  if (block.kind === "commit") return <CommitChangesCard block={block} />;
+  if (block.kind === "budget") return <div className="review-stat-card">
+    <div className="review-stat-item">
+      <span>总预算</span>
+      <strong>{block.budget} {block.currency}</strong>
+    </div>
+    {block.estimated_total != null && <div className="review-stat-item">
+      <span>预计费用</span>
+      <strong>{block.estimated_total} {block.currency}</strong>
+    </div>}
+  </div>;
+  if (block.kind === "guide") return <details className="review-subcard review-guide-card">
+    <summary>第 {block.day} 天攻略原文</summary>
+    <p>{block.text}</p>
+  </details>;
+  if (block.kind === "audit") return <div className="review-subcard review-audit-card">
+    <strong className="review-subcard-title">审核结果</strong>
+    {block.estimated_total != null && <p className="review-subcard-meta">预计费用 {block.estimated_total} {block.currency}
       {block.remaining != null && ` · 预算余额 ${block.remaining} ${block.currency || ""}`}</p>}
-    {block.budget_items?.length > 0 && <details><summary>费用明细</summary><ul>
+    {block.budget_items?.length > 0 && <details className="review-audit-details"><summary>费用明细</summary><ul>
       {block.budget_items.map((item, index) => <li key={index}>
         {item.label} · {item.cost_unknown ? "费用未知" : `${item.counted_total} ${block.currency || ""}`}
         {item.source && ` · ${item.source}`}
       </li>)}
     </ul></details>}
-    {block.issues?.length ? <ol>{block.issues.map((issue, index) => <li key={index}>{issue.message}</li>)}</ol>
-      : <p>暂无审核提示</p>}
+    {block.issues?.length ? <ol className="review-audit-issues">{block.issues.map((issue, index) => <li key={index}>{issue.message}</li>)}</ol>
+      : <p className="review-subcard-meta">暂无审核提示</p>}
   </div>;
-  if (block.kind === "day") return <div>
-    <p>第 {block.day} 天</p>
-    <ul>{block.items.map(item => <li key={item.item_id}>
-      {item.time_of_day} {item.title}{item.duration_minutes != null && ` · 停留 ${item.duration_minutes} 分钟`}
-    </li>)}</ul>
-    {block.routes?.map(route => <p key={`${route.origin_item_id}:${route.destination_item_id}`}>
-      {block.items.find(item => item.item_id === route.origin_item_id)?.title} → {block.items.find(item => item.item_id === route.destination_item_id)?.title}
-      {route.duration_minutes != null && ` · ${route.duration_minutes} 分钟`}{route.source === "provisional_estimate" && " · 临时估算"}
-      {route.options?.length > 0 && <small> · 可选 {route.options.map(option =>
-        (sheetRouteModes[option.mode] || option.mode) + (option.minutes == null ? "" : ` ${option.minutes} 分钟`)).join("、")}</small>}
-    </p>)}
-  </div>;
-  if (block.kind === "place_detail") return <div>
+  if (block.kind === "day") {
+    return <ScheduleTimelineCard heading={`第 ${block.day} 天`} items={block.items || []} routes={block.routes || []} />;
+  }
+  if (block.kind === "place_detail") return <div className="review-subcard review-detail-card">
     <p>停留 {block.duration_minutes ?? "待确认"}{block.duration_minutes != null && " 分钟"} · {block.ticket_required == null ? "门票待确认" : block.ticket_required ? "需要门票" : "无需门票"}</p>
     <p>预计花费 {block.estimated_cost == null ? "待确认" : `${block.estimated_cost} ${block.currency || ""}`}</p>
-    {block.visit_tips && <p>{block.visit_tips}</p>}
+    {block.visit_tips && <p className="review-detail-tips">{block.visit_tips}</p>}
   </div>;
-  if (block.kind === "candidates") return <section className="review-place-cards" aria-label="地点候选">
-    <p>{block.city}{block.radius_meters != null && ` · 搜索半径 ${block.radius_meters} 米`}</p>
-    {block.candidates.map(place => <PlaceCard key={place.place_id} place={place} />)}
-    {block.warnings?.map(warning => <p key={warning}>{warning}</p>)}
-  </section>;
-  if (block.kind === "task_status") return <ul>
+  if (block.kind === "candidates") return <CandidatesCard block={block} />;
+  if (block.kind === "task_status") return <ul className="review-task-status-list">
     {block.tasks.map((task, index) => <li key={index}>
-      {task.label} · {taskStatusLabels[task.status] || task.status}{task.message && ` · ${task.message}`}
+      <span className={`review-task-pill is-${task.status}`}>{taskStatusLabels[task.status] || task.status}</span>
+      <span>{task.label}{task.message && ` · ${task.message}`}</span>
     </li>)}
   </ul>;
   if (block.kind === "preview") return <section aria-label="行程修改预览">
@@ -86,13 +393,15 @@ function ReviewBlock({ block, onEdit, onSelect, onDecision, canConfirm, canCance
 
 function PlaceCard({ place }) {
   const [imageFailed, setImageFailed] = useState(false);
+  const minutes = place.travel_minutes ?? place.walk_minutes;
+  const modeLabel = travelModeLabels[place.travel_mode] || "步行";
   return <article className="review-place-card">
     {place.image_url && !imageFailed
       ? <img src={apiUrl(place.image_url)} alt={place.name} loading="lazy" onError={() => setImageFailed(true)} />
       : <div className="review-place-image-placeholder">暂无图片</div>}
     <div><strong>{place.name}</strong>
       {place.address && <p>{place.address}</p>}
-      <p>{place.walk_minutes == null ? "步行耗时未知" : `步行 ${place.walk_minutes} 分钟`}
+      <p>{minutes == null ? `${modeLabel}耗时未知` : `${modeLabel} ${minutes} 分钟`}
         {place.duration_minutes != null && ` · 建议停留 ${place.duration_minutes} 分钟`}</p>
       <p>{place.cost_per_person == null ? "费用未知" : `人均估算 ${place.cost_per_person}${place.currency ? ` ${place.currency}` : "（币种待确认）"}`}</p>
       {place.opening_hours && <p>{place.opening_hours}</p>}
@@ -104,7 +413,7 @@ function PlaceCard({ place }) {
 export default function ReviewAssistant({
   api, planId, planVersion, destination, day, undoCard, disabled, retryDraftId, onEdit, onUndo, onDraft, onCommit,
 }) {
-  const [conversationId] = useState(() => conversationKey(planId));
+  const [conversationId, setConversationId] = useState(() => readConversationId(planId));
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
   const [turns, setTurns] = useState([]);
@@ -114,6 +423,7 @@ export default function ReviewAssistant({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [questionIndex, setQuestionIndex] = useState(0);
+  const [dismissedQuestionId, setDismissedQuestionId] = useState(null);
   const request = useRef(null);
   const turnRevision = useRef(0);
   const launcher = useRef(null);
@@ -123,9 +433,9 @@ export default function ReviewAssistant({
   const headingId = useId();
   const path = `/api/plans/${encodeURIComponent(planId)}/planning/assistant`;
   const isCurrent = reply?.plan_version === planVersion;
-  // 历史卡片只保留结果。当前可操作的问题和草稿集中到输入区，随版本变更一起失效。
+  // 历史卡片只保留结果。当前可操作的问题和草稿集中到输入区，随版本变更或用户提交一起失效。
   const questions = isCurrent && reply.status === "waiting_user"
-    ? (reply.blocks || []).filter(block => block.kind === "question") : [];
+    ? (reply.blocks || []).filter(block => block.kind === "question" && block.question_id !== dismissedQuestionId) : [];
   const question = questions[Math.min(questionIndex, Math.max(questions.length - 1, 0))];
   const preview = isCurrent ? reply.blocks?.find(block => block.kind === "preview") : null;
 
@@ -133,18 +443,30 @@ export default function ReviewAssistant({
     if (!open || busy) return;
     const revision = turnRevision.current;
     const controller = new AbortController();
-    api(`${path}?conversation_id=${conversationId}`, { signal: controller.signal })
+    api(`${path}/history?conversation_id=${encodeURIComponent(conversationId)}`, { signal: controller.signal })
+      .then(data => {
+        if (controller.signal.aborted || revision !== turnRevision.current) return;
+        if (data?.conversation_id && data.conversation_id !== conversationId && data.turns?.length) {
+          saveConversationId(planId, data.conversation_id);
+          setConversationId(data.conversation_id);
+        }
+        if (data?.turns?.length) {
+          setTurns(current => mergeRestoredTurns(current, data.turns));
+        }
+      })
+      .catch(() => {});
+
+    api(`${path}?conversation_id=${encodeURIComponent(conversationId)}`, { signal: controller.signal })
       .then(result => {
         if (controller.signal.aborted || revision !== turnRevision.current) return;
         setReply(result);
         applyCommit(result);
         if (result.status === "running") setError("请求仍在处理，请稍后重新打开聊天查看结果。");
-        else setTurns(current => current.some(turn => turn.reply.run_id === result.run_id)
-          ? current : [...current, { id: `restored-${result.run_id}`, text: "恢复上次对话", reply: result }]);
+        else setTurns(current => mergeStatusTurn(current, result));
       })
       .catch(cause => { if (!controller.signal.aborted && cause.status !== 404 && cause.status !== 409) setError(cause.message); });
     return () => controller.abort();
-  }, [api, conversationId, open, path, planVersion]);
+  }, [api, conversationId, open, path, planId, planVersion]);
 
   useEffect(() => {
     if (!open || !reply || !["waiting_user", "running"].includes(reply.status)) return;
@@ -153,14 +475,14 @@ export default function ReviewAssistant({
     const expires = reply.blocks?.find(block => block.kind === "question")?.expires_at;
     const delay = reply.status === "running" ? 1000 : Math.max(100, (expires * 1000 || Date.now()) - Date.now() + 100);
     const timer = setTimeout(() => {
-      api(`${path}?conversation_id=${conversationId}&run_id=${reply.run_id}`, { signal: controller.signal })
+      api(`${path}?conversation_id=${encodeURIComponent(conversationId)}&run_id=${encodeURIComponent(reply.run_id)}`, { signal: controller.signal })
         .then(result => {
           if (controller.signal.aborted || revision !== turnRevision.current) return;
           setReply(result);
           applyCommit(result);
           if (result.status !== "running") {
             setError("");
-            setTurns(current => [...current, { id: newId(), text: "更新执行状态", reply: result }]);
+            setTurns(current => mergeStatusTurn(current, result));
           }
         })
         .catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
@@ -168,13 +490,16 @@ export default function ReviewAssistant({
     return () => { clearTimeout(timer); controller.abort(); };
   }, [api, conversationId, open, path, reply]);
 
-  useEffect(() => setQuestionIndex(0), [reply, planVersion]);
+  useEffect(() => {
+    setQuestionIndex(0);
+    setDismissedQuestionId(null);
+  }, [reply, planVersion]);
 
   useEffect(() => () => request.current?.abort(), []);
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
-    api(`${path}/undo?conversation_id=${conversationId}`, { signal: controller.signal })
+    api(`${path}/undo?conversation_id=${encodeURIComponent(conversationId)}`, { signal: controller.signal })
       .then(data => { if (!controller.signal.aborted) setCards(data.cards); })
       .catch(cause => {
         if (!controller.signal.aborted && cause.status !== 404) setError(cause.message);
@@ -198,6 +523,7 @@ export default function ReviewAssistant({
   async function send(message, answer) {
     if ((!message.trim() && !answer) || busy || request.current || !planVersion || retryDraftId || reply?.status === "running") return;
     setError("");
+    if (!answer) setText("");
     turnRevision.current += 1;
     setBusy(true);
     const controller = new AbortController();
@@ -217,7 +543,6 @@ export default function ReviewAssistant({
       }
       if (result.status !== "failed" || result.blocks?.length) {
         setTurns(current => [...current, { id: payload.message_id, text: message, reply: result }]);
-        setText("");
       }
       applyCommit(result);
     } catch (cause) {
@@ -236,13 +561,16 @@ export default function ReviewAssistant({
 
   function answerQuestion(optionIds, customText = "") {
     if (!question) return;
-    const labels = question.options.filter(option => optionIds.includes(option.id)).map(option => option.label);
+    const currentQuestion = question;
+    setDismissedQuestionId(currentQuestion.question_id);
+    const labels = currentQuestion.options.filter(option => optionIds.includes(option.id)).map(option => option.label);
     const message = [labels.length ? `选择 ${labels.join("、")}` : "", customText.trim()].filter(Boolean).join("。 ");
-    void send(message, { question_id: question.question_id, option_ids: optionIds, custom_text: customText.trim() });
+    void send(message, { question_id: currentQuestion.question_id, option_ids: optionIds, custom_text: customText.trim() });
   }
 
   async function cancelQuestion() {
     if (busy || !reply) return;
+    if (question) setDismissedQuestionId(question.question_id);
     turnRevision.current += 1;
     setBusy(true);
     setError("");
@@ -325,12 +653,13 @@ export default function ReviewAssistant({
         {turns.map(turn => <div className="review-assistant-turn" key={turn.id}>
           <p className="review-assistant-question">{turn.text}</p>
           <div className="review-assistant-answer">
-            <p>{turn.reply.message}</p>
+            <AssistantMessageText text={turn.reply.message} />
             {turn.reply.blocks?.map((block, index) => {
-              const isCurrent = turn.reply === reply && reply.plan_version === planVersion;
-              if (isCurrent && block.kind === "preview" && !question) return null;
-              if (isCurrent && block.kind === "question") return null;
-              const canAct = isCurrent && !busy;
+              const isCurrentTurn = Boolean(reply) && (turn.reply === reply || turn.reply?.run_id === reply.run_id)
+                && reply.plan_version === planVersion;
+              if (isCurrentTurn && block.kind === "preview" && !question) return null;
+              if (isCurrentTurn && block.kind === "question") return null;
+              const canAct = isCurrentTurn && !busy;
               return <ReviewBlock key={index} block={block}
                 onEdit={canAct && !disabled ? item => onEdit(item, conversationId, reply.plan_version) : undefined}
               />;

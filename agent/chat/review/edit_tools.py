@@ -357,7 +357,245 @@ def _prepare_review_changes(
                           [issue["message"] for issue in acceptance["blocking_issues"]])
 
 
-def _commit_review_changes(scope: ReviewScope, prepared: PreparedReview) -> AppliedReview:
+_ROUTE_MODE_LABELS = {
+    "WALK": "步行",
+    "TRANSIT": "公交",
+    "DRIVE": "驾车/打车",
+}
+
+
+def _clip(text: str | None, limit: int) -> str | None:
+    if text is None:
+        return None
+    cleaned = str(text).strip()
+    if not cleaned:
+        return None
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
+
+
+def _format_money(amount, currency: str | None) -> str:
+    if amount is None:
+        return "待确认"
+    number = int(amount) if isinstance(amount, float) and amount.is_integer() else amount
+    unit = (currency or "元").strip()
+    return f"{number} {unit}" if unit and not unit.startswith("元") else f"{number}{unit or '元'}"
+
+
+def _position_clause(day_items: list[dict], item_id: str, before_item_id: str | None = None) -> str:
+    index = next((idx for idx, entry in enumerate(day_items) if entry.get("item_id") == item_id), None)
+    if index is None:
+        return ""
+    prev_item = day_items[index - 1] if index > 0 else None
+    next_item = day_items[index + 1] if index + 1 < len(day_items) else None
+    if before_item_id and next_item and next_item.get("item_id") == before_item_id and next_item.get("title"):
+        return f"「{next_item['title']}」之前"
+    if prev_item and prev_item.get("title"):
+        return f"「{prev_item['title']}」之后"
+    if next_item and next_item.get("title"):
+        return f"「{next_item['title']}」之前"
+    return ""
+
+
+def _add_change(changes: list[dict], kind: str, summary: str, *, day: int | None = None,
+                before: str | None = None, after: str | None = None) -> None:
+    if len(changes) >= 32:
+        return
+    clipped_summary = _clip(summary, 240)
+    if not clipped_summary:
+        return
+    entry: dict = {"kind": kind, "summary": clipped_summary}
+    if isinstance(day, int) and day >= 1:
+        entry["day"] = day
+    clipped_before = _clip(before, 120)
+    clipped_after = _clip(after, 120)
+    if clipped_before is not None:
+        entry["before"] = clipped_before
+    if clipped_after is not None:
+        entry["after"] = clipped_after
+    changes.append(entry)
+
+
+def summarize_commit_changes(original: dict, updated: dict, action: str, payload: dict) -> list[dict]:
+    """根据前后行程快照与执行的操作生成面向用户的真实变更清单。"""
+    changes: list[dict] = []
+    orig_itinerary = [item for item in original.get("itinerary", ()) if isinstance(item, dict)]
+    next_itinerary = [item for item in updated.get("itinerary", ()) if isinstance(item, dict)]
+    orig_items = {item["item_id"]: item for item in orig_itinerary if item.get("item_id")}
+    next_items = {item["item_id"]: item for item in next_itinerary if item.get("item_id")}
+    orig_pending = {
+        item["item_id"]: item
+        for item in (original.get("planning") or {}).get("unscheduled_items", ())
+        if isinstance(item, dict) and item.get("item_id")
+    }
+    orig_by_ref = {item["reference_id"]: item for item in orig_itinerary if item.get("reference_id")}
+    next_by_ref = {item["reference_id"]: item for item in next_itinerary if item.get("reference_id")}
+    next_by_day: dict[int, list[dict]] = {}
+    for item in next_itinerary:
+        if isinstance(item.get("day"), int):
+            next_by_day.setdefault(item["day"], []).append(item)
+    currency = updated.get("currency") or original.get("currency") or "元"
+
+    if action != "review_changes":
+        if action == "optimize_routes":
+            orig_by_day: dict[int, list[str]] = {}
+            for item in orig_itinerary:
+                if isinstance(item.get("day"), int) and item.get("title"):
+                    orig_by_day.setdefault(item["day"], []).append(item["title"])
+            for day_num, items in sorted(next_by_day.items()):
+                new_titles = [item["title"] for item in items if item.get("title")]
+                if orig_by_day.get(day_num) != new_titles:
+                    _add_change(changes, "move", f"已按路线最优重排第 {day_num} 天游览顺序", day=day_num)
+            if not changes:
+                _add_change(changes, "move", "已优化行程游览顺序")
+        elif action == "recalculate_routes":
+            _add_change(changes, "route", "已重新计算路线与通勤耗时")
+        elif action == "confirm":
+            _add_change(changes, "schedule", "已确认最终行程单")
+        elif action == "candidates":
+            _add_change(changes, "route", "已刷新大交通方案")
+        return changes
+
+    for operation in payload.get("operations", ()):
+        op_action = operation.get("action")
+        vals = operation.get("payload") or {}
+        if op_action == "review_place":
+            activity_id = vals.get("activity_id")
+            new_item = next_by_ref.get(activity_id)
+            old_item = orig_items.get(vals.get("item_id"))
+            day_num = (new_item or old_item or {}).get("day")
+            new_title = (new_item or {}).get("title") or "新地点"
+            if vals.get("replace"):
+                old_title = (old_item or {}).get("title") or "原地点"
+                _add_change(
+                    changes, "replace",
+                    f"第 {day_num} 天替换行程地点" if day_num else "替换行程地点",
+                    day=day_num, before=old_title, after=new_title,
+                )
+            else:
+                pos = _position_clause(next_by_day.get(day_num, []), new_item["item_id"]) if new_item and day_num else ""
+                day_prefix = f"第 {day_num} 天" if day_num else "行程"
+                summary = f"「{new_title}」加入{day_prefix}{pos}" if pos else f"「{new_title}」加入{day_prefix}"
+                _add_change(changes, "add", summary, day=day_num, after=(new_item or {}).get("time_of_day"))
+        elif op_action == "remove_activity":
+            old_item = orig_items.get(vals.get("item_id"))
+            old_title = (old_item or {}).get("title") or "原地点"
+            day_num = (old_item or {}).get("day")
+            summary = f"从第 {day_num} 天移除「{old_title}」" if day_num else f"移除「{old_title}」"
+            _add_change(changes, "remove", summary, day=day_num, before=old_title)
+        elif op_action == "move_activity":
+            item_id = vals.get("item_id")
+            old_item = orig_items.get(item_id) or orig_pending.get(item_id)
+            new_item = next_items.get(item_id)
+            if new_item is None and old_item and old_item.get("reference_id"):
+                new_item = next_by_ref.get(old_item["reference_id"])
+            title = (new_item or old_item or {}).get("title") or "地点"
+            old_day = (old_item or {}).get("day")
+            new_day = (new_item or {}).get("day") or vals.get("target_day")
+            pos = _position_clause(
+                next_by_day.get(new_day, []),
+                new_item["item_id"],
+                before_item_id=vals.get("before_item_id"),
+            ) if new_item and new_day else ""
+            if old_day and new_day and old_day != new_day:
+                summary = f"「{title}」从第 {old_day} 天移至第 {new_day} 天{pos}"
+                _add_change(
+                    changes, "move", summary, day=new_day,
+                    before=f"第 {old_day} 天",
+                    after=f"第 {new_day} 天{(' ' + new_item['time_of_day']) if new_item and new_item.get('time_of_day') else ''}",
+                )
+            elif pos:
+                old_time = (old_item or {}).get("time_of_day")
+                new_time = (new_item or {}).get("time_of_day")
+                diff_time = old_time and new_time and old_time != new_time
+                _add_change(
+                    changes, "move", f"「{title}」调至{pos}", day=new_day,
+                    before=old_time if diff_time else None,
+                    after=new_time if diff_time else None,
+                )
+            else:
+                _add_change(changes, "move", f"已调整「{title}」行程顺序", day=new_day)
+        elif op_action == "update_activity":
+            activity_id = vals.get("activity_id")
+            old_item = orig_by_ref.get(activity_id)
+            new_item = next_by_ref.get(activity_id)
+            title = (new_item or old_item or {}).get("title") or "地点"
+            day_num = (new_item or old_item or {}).get("day")
+            recorded = 0
+            old_dur = (old_item or {}).get("duration_minutes")
+            new_dur = (new_item or {}).get("duration_minutes")
+            if new_dur != old_dur and new_dur is not None:
+                _add_change(changes, "update", f"调整「{title}」停留时长", day=day_num,
+                            before=f"{old_dur} 分钟" if old_dur is not None else "未设置", after=f"{new_dur} 分钟")
+                recorded += 1
+            old_time = (old_item or {}).get("time_of_day")
+            new_time = (new_item or {}).get("time_of_day")
+            if vals.get("time_of_day") and new_time != old_time:
+                _add_change(changes, "schedule", f"调整「{title}」到访时间", day=day_num,
+                            before=old_time or "自动安排", after=new_time or vals.get("time_of_day"))
+                recorded += 1
+            old_cost = (old_item or {}).get("estimated_cost")
+            new_cost = (new_item or {}).get("estimated_cost")
+            if new_cost != old_cost and new_cost is not None:
+                _add_change(changes, "budget", f"调整「{title}」预计花费", day=day_num,
+                            before=_format_money(old_cost, currency), after=_format_money(new_cost, currency))
+                recorded += 1
+            old_ticket = (old_item or {}).get("ticket_required")
+            new_ticket = (new_item or {}).get("ticket_required")
+            if new_ticket != old_ticket and new_ticket is not None:
+                _add_change(
+                    changes, "update", f"更新「{title}」门票要求", day=day_num,
+                    before="需要门票" if old_ticket else ("无需门票" if old_ticket is False else "待确认"),
+                    after="需要门票" if new_ticket else "无需门票",
+                )
+                recorded += 1
+            if (old_item or {}).get("visit_tips") != (new_item or {}).get("visit_tips"):
+                _add_change(changes, "update", f"已更新「{title}」游览备注", day=day_num)
+                recorded += 1
+            if not recorded:
+                _add_change(changes, "update", f"已更新「{title}」详情", day=day_num)
+        elif op_action == "update_budget":
+            _add_change(
+                changes, "budget", "调整总预算",
+                before=_format_money(original.get("budget"), currency),
+                after=_format_money(updated.get("budget"), currency),
+            )
+        elif op_action == "route_mode":
+            origin = next_items.get(vals.get("origin_item_id")) or orig_items.get(vals.get("origin_item_id")) or {}
+            dest = next_items.get(vals.get("destination_item_id")) or orig_items.get(vals.get("destination_item_id")) or {}
+            old_route = next(
+                (r for r in original.get("routes", ())
+                 if r.get("origin_item_id") == vals.get("origin_item_id")
+                 and r.get("destination_item_id") == vals.get("destination_item_id")),
+                None,
+            )
+            old_mode = _ROUTE_MODE_LABELS.get(str((old_route or {}).get("travel_mode") or "").upper())
+            new_mode = _ROUTE_MODE_LABELS.get(str(vals.get("travel_mode") or "").upper(), str(vals.get("travel_mode") or ""))
+            _add_change(
+                changes, "route",
+                f"「{origin.get('title') or '起点'} → {dest.get('title') or '终点'}」通勤方式",
+                day=origin.get("day") or dest.get("day"),
+                before=old_mode, after=new_mode,
+            )
+        elif op_action == "day_departure":
+            day_num = vals.get("day")
+            old_dep = ((original.get("planning") or {}).get("day_departures") or {}).get(str(day_num))
+            _add_change(changes, "schedule", f"调整第 {day_num} 天出发时间", day=day_num,
+                        before=old_dep, after=vals.get("time"))
+        elif op_action == "transport_stops":
+            item = next_items.get(vals.get("item_id")) or orig_items.get(vals.get("item_id")) or {}
+            _add_change(
+                changes, "route", f"更新「{item.get('title') or '大交通'}」起终点", day=item.get("day"),
+                after=f"{vals.get('departure_location', '')} → {vals.get('arrival_location', '')}",
+            )
+        elif op_action == "complete_lodging":
+            _add_change(changes, "schedule", "已补全行程住宿安排")
+        elif op_action == "acknowledge_purchase":
+            _add_change(changes, "update", "已确认预订项目")
+
+    return changes
+
+
+def _commit_review_changes(scope: ReviewScope, prepared: PreparedReview, original: dict) -> AppliedReview:
     """只执行短事务，返回实际保存的快照和回执。"""
     action, payload, updated = prepared.action, prepared.payload, prepared.updated
 
@@ -375,14 +613,15 @@ def _commit_review_changes(scope: ReviewScope, prepared: PreparedReview) -> Appl
                 uuid4().hex, scope.actor_id, scope.conversation_id, scope.plan_version, "activity", vals["activity_id"]
             )
 
-    ui_blocks = [{"kind": "commit", "commit_id": commit_id, "plan_version": fingerprint(updated)}]
+    commit_changes = summarize_commit_changes(original, updated, action, payload)
+    ui_blocks = [{"kind": "commit", "commit_id": commit_id, "plan_version": fingerprint(updated), "changes": commit_changes}]
     committed, saved = commit_review_changes(
         key,
         action,
         payload,
         updated,
         {"status": "done", "message": "已执行并保存行程修改。", "blocks": ui_blocks},
-        intent=intent,
+        intent=intent, original=original,
     )
     return AppliedReview(
         commit_id=commit_id,
@@ -398,7 +637,7 @@ def _commit_review_changes(scope: ReviewScope, prepared: PreparedReview) -> Appl
 async def _commit_and_refresh(runtime: "ReviewRuntime", prepared: PreparedReview) -> AppliedReview:
     # 已开始的 SQL 事务不能靠取消线程回滚；先收取确定结果并同步版本。
     with CancelScope(shield=True):
-        applied = await asyncio.to_thread(_commit_review_changes, runtime.ledger.scope, prepared)
+        applied = await asyncio.to_thread(_commit_review_changes, runtime.ledger.scope, prepared, runtime.plan)
         runtime.accept_commit(applied)
         return applied
 

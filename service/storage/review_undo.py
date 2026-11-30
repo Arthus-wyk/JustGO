@@ -7,6 +7,8 @@ from typing import Literal
 from service.storage.planning_jobs import PlanConflict, fingerprint, transaction, write_review_changes
 from service.storage.review_checkpoints import ensure_review_checkpoints
 from service.storage.travel_db import row_to_plan
+from service.travel.memory_audit import record_manual_edit
+from uuid import NAMESPACE_URL, uuid5
 
 _COLUMNS = ("budget", "itinerary", "routes", "planning")
 _CONFLICT = "行程已更新，或撤回卡已失效。请重新读取行程。"
@@ -125,7 +127,10 @@ def undo(plan_id: str, actor_id: str, conversation_id: str, action_id: str, plan
         completed = {"actor_id": actor_id, "card": state["card"], "receipt": receipt}
         cursor.execute("UPDATE review_checkpoints SET status='undo_done',state_json=%s WHERE checkpoint_id=%s",
                        (json.dumps(completed, ensure_ascii=False), action_id))
-        return receipt
+    event_id = uuid5(NAMESPACE_URL, f"travel-review-undo:{actor_id}:{plan_id}:{action_id}").hex
+    record_manual_edit(actor_id, plan_id, current, restored, source="review_undo", action="undo",
+                       commit_ref=action_id, event_id=event_id)
+    return receipt
 
 
 def cards(plan_id: str, actor_id: str, conversation_id: str) -> list[dict]:

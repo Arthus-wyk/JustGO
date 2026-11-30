@@ -10,6 +10,7 @@ from time import perf_counter
 from typing import Any, Callable
 
 from evals.review_store import OfflineReviewStore
+from evals.memory_store import OfflineMemoryStore
 from agent.chat.review.model_adapter import ModelAdapter
 from agent.chat.review.output import public_blocks
 from agent.chat.review.workflow import ReviewWorkflow
@@ -226,6 +227,7 @@ def replay_planning_cassette(
             amap=player,
             ocr=player,
             xhs=player,
+            memory=OfflineMemoryStore(),
             deterministic=True,
             fast_sleep=True,
         ):
@@ -306,6 +308,7 @@ async def _replay_review_async(
             llm=player,
             amap=amap_hook,
             review_commit=store.commit,
+            memory=OfflineMemoryStore(),
             deterministic=True,
             fast_sleep=True,
         ):
@@ -368,6 +371,7 @@ async def _replay_review_async(
         ocr=player,
         review_commit=store.commit,
         review_rewrite=rewrite_hook,
+        memory=OfflineMemoryStore(),
         deterministic=True,
         fast_sleep=True,
     ):

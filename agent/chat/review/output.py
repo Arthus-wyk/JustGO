@@ -31,6 +31,8 @@ class PlaceCard(ToolInput):
     address: str | None = None
     image_url: str | None = Field(default=None, pattern=r'^/api/maps/place-photos/[A-Za-z0-9_-]+$')
     walk_minutes: Minutes | None = None
+    travel_mode: Literal['walk', 'transit', 'drive'] | None = None
+    travel_minutes: Minutes | None = None
     duration_minutes: Minutes | None = None
     cost_per_person: Money | None = None
     currency: str | None = None
@@ -44,6 +46,7 @@ class CandidatesBlock(ToolInput):
     kind: Literal['candidates']
     city: str
     category: Literal['food', 'attraction', 'hotel']
+    travel_mode: Literal['walk', 'transit', 'drive'] | None = None
     radius_meters: int | None = None
     requested_count: int
     matched_count: int | None = None
@@ -139,10 +142,19 @@ class TaskStatusBlock(ToolInput):
     tasks: list[TaskStatus]
 
 
+class CommitChange(ToolInput):
+    kind: Literal['add', 'remove', 'replace', 'move', 'update', 'budget', 'route', 'schedule']
+    summary: str = Field(min_length=1, max_length=240)
+    day: int | None = Field(default=None, ge=1)
+    before: str | None = Field(default=None, max_length=120)
+    after: str | None = Field(default=None, max_length=120)
+
+
 class CommitBlock(ToolInput):
     kind: Literal['commit']
     commit_id: str = Field(pattern=r'^[a-f0-9]{32}$')
     plan_version: str = Field(pattern=r'^[a-f0-9]{64}$')
+    changes: list[CommitChange] = Field(default_factory=list, max_length=32)
 
 
 ReviewBlock = Annotated[TextBlock | QuestionBlock | CandidatesBlock | BudgetBlock | DayBlock |

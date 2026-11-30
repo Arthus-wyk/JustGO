@@ -14,6 +14,7 @@ class HistoryTurn:
     user: str
     assistant: str
     context: dict[str, Any]
+    turn_id: int = 0
 
     def as_messages(self) -> list[dict[str, str]]:
         # 必须使用对话角色；历史工具结果不能直接作为孤立的 role=tool 重放。
@@ -32,6 +33,8 @@ def _safe_candidate(item: Any, index: int) -> dict[str, Any]:
         "index": index,
         "name": item.get("name"),
         "walk_minutes": item.get("walk_minutes"),
+        "travel_mode": item.get("travel_mode"),
+        "travel_minutes": item.get("travel_minutes"),
         "cost_per_person": item.get("cost_per_person"),
     }.items() if value is not None}
 
@@ -80,7 +83,7 @@ def _safe_block(block: dict) -> dict[str, Any] | None:
 def safe_tool_event(name: str, arguments: dict, result: dict) -> dict[str, Any]:
     """严格按工具白名单投影结果，不保存未知 payload / 搜索原始响应 / 用户备注。"""
     safe_args: dict[str, Any] = {}
-    for field in ("day", "item_id", "anchor_item_id", "category", "query"):
+    for field in ("day", "item_id", "anchor_item_id", "category", "query", "travel_mode", "radius_meters"):
         value = arguments.get(field)
         if isinstance(value, (str, int)):
             safe_args[field] = str(value)[:100] if isinstance(value, str) else value
@@ -108,7 +111,7 @@ def safe_tool_event(name: str, arguments: dict, result: dict) -> dict[str, Any]:
         if projected:
             event["result"] = projected
     elif name == "estimate_review_walk":
-        event["result"] = {"walk_minutes": payload.get("walk_minutes")}
+        event["result"] = {k: payload.get(k) for k in ("walk_minutes", "travel_mode", "travel_minutes") if payload.get(k) is not None}
     # 错误只用于历史解释，不推送原始异常或内部 stack trace。
     if status == "error":
         error = result.get("error")
@@ -129,3 +132,60 @@ def build_context(reply: dict, tool_events: list[dict], rewritten_prompt: str | 
         "blocks": blocks,
         "tool_events": tool_events[-14:],
     }
+
+
+def _compact_candidate_block(block: dict) -> dict:
+    """只保留指代所需的候选顺序和名称，候选 ID 仅在本轮账本中有效。"""
+    category = block.get("category")
+    candidates = []
+    for index, item in enumerate(block.get("candidates", [])[:8], 1):
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        candidate = _safe_candidate(item, item.get("index", index))
+        if category:
+            candidate["category"] = category
+        candidates.append(candidate)
+    return {"kind": "candidates", "category": category, "city": block.get("city"),
+            "anchor_item_id": block.get("anchor_item_id"), "candidates": candidates,
+            "historical_only": True}
+
+
+def project_history(turns: list[HistoryTurn], *, keep_details: int = 2) -> list[HistoryTurn]:
+    """缩小模型历史投影，过滤无有效上下文的纯系统失败轮，原始记录留在数据库。"""
+    usable = [
+        turn for turn in turns
+        if not (
+            turn.context.get("status") == "failed"
+            and not turn.context.get("resolved_intent")
+            and not turn.context.get("blocks")
+            and not turn.context.get("tool_events")
+        )
+    ]
+    projected = []
+    detail_start = max(0, len(usable) - keep_details)
+    for index, turn in enumerate(usable):
+        source = turn.context
+        context = {key: source[key] for key in ("status", "resolved_intent") if key in source}
+        if index >= detail_start:
+            blocks = [
+                _compact_candidate_block(block) if block.get("kind") == "candidates" else block
+                for block in source.get("blocks", [])
+                if isinstance(block, dict) and block.get("kind") != "day"
+            ]
+            events = [event for event in source.get("tool_events", []) if isinstance(event, dict)]
+            if not any(block.get("kind") == "candidates" and block.get("candidates") for block in blocks):
+                result = next((
+                    event["result"] for event in reversed(events)
+                    if isinstance(event.get("result"), dict) and event["result"].get("candidates")
+                ), None)
+                if result:
+                    blocks.append(_compact_candidate_block(result))
+            if blocks:
+                context["blocks"] = blocks
+            # 查询结果可能已出现在交付块中，仅留有独立语义的动作及步行核验。
+            independent_events = [event for event in events
+                                  if event.get("tool") in {"apply_review_changes", "estimate_review_walk"}]
+            if independent_events:
+                context["tool_events"] = independent_events
+        projected.append(HistoryTurn(turn.user, turn.assistant, context, turn.turn_id))
+    return projected

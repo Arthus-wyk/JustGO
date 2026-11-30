@@ -21,7 +21,7 @@ def snapshot(runtime: ReviewRuntime) -> dict:
         else:
             existing['refs'].append(ref)
     return {'run_id': run.run_id, 'version': run.version, 'question': run.question,
-        'parent_messages': run.parent_messages, 'messages': run.messages,
+        'parent_messages': run.parent_messages, 'messages': run.messages, 'memory_read': run.memory_read,
         'tool_events': run.tool_events, 'last_rewritten': run.last_rewritten,
         'rewritten': runtime.rewritten.model_dump(mode='json') if runtime.rewritten else None,
         'commits': [asdict(commit) for commit in runtime.commits],
@@ -37,6 +37,7 @@ def restore(state: dict) -> ReviewRun:
     run = ReviewRun(state['version'], run_id=state['run_id'])
     run.question = state['question']
     run.parent_messages = state['parent_messages']
+    run.memory_read = state.get('memory_read')
     run.messages = state['messages']
     run.tool_events = state['tool_events']
     run.last_rewritten = state['last_rewritten']

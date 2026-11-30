@@ -203,6 +203,20 @@ VITE_AMAP_SECURITY_CODE=your-security-code
 
 它与后端的 Web 服务 `AMAP_API_KEY` 不同。生产部署可按高德安全密钥代理方案设置 `VITE_AMAP_SERVICE_HOST`，由代理保存安全密钥。静态地图和地点缩略图仍由后端提供。
 
+### 启用记忆与审核上下文压缩
+
+审核助手从已保存的行程生成工作记忆；近期对话去重和过期工具结果折叠默认开启。设置
+`TRAVEL_CONTEXT_COMPRESSION_ENABLED=0` 可关闭这两项压缩及滚动摘要。
+
+- 需要跨行程学习偏好时，在 API 和记忆 Worker 中设置 `TRAVEL_MEMORY_ENABLED=1`，在
+  `.env` 配置独立的 `MEMORY_LLM_*` 与 `MEMORY_EMBEDDING_*`，然后启动
+  `uv run python -m service.travel.memory_worker`。编辑留痕也由该开关控制。
+- 设置 `TRAVEL_MEMORY_READ_ENABLED=1` 后，审核搜索与编辑可读取同场景偏好。本机审核模式下创建的攻略生成任务在首次运行时冻结偏好快照。写入与读取可分别启停。
+- 设置 `TRAVEL_SESSION_SUMMARY_ENABLED=1` 并配置专用记忆模型，可异步归纳较早的审核轮次。
+  达到 10 个未归纳轮次时先归纳最早 6 轮，保留最近 4 轮。摘要未就绪时继续使用水位后的原文。
+
+相关表由 MySQL 按需创建。关闭功能开关后保留已有数据。回放可使用离线快照或空记忆，访问不了外部记忆服务。
+
 ### 启动 MCP 服务
 
 ```powershell

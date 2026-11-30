@@ -25,6 +25,13 @@ data
 !/tests/test_xhs_generation_contracts.py
 !/tests/test_xhs_pre_meal.py
 !/tests/test_xhs_dining_photos.py
+!/tests/test_embedding_client.py
+!/tests/test_memory_storage.py
+!/tests/test_memory_rules.py
+!/tests/test_memory_worker.py
+!/tests/test_memory_retrieval.py
+!/tests/test_memory_integration.py
+!/tests/test_review_compaction.py
 /evals/cassettes/
 
 .uv-cache/

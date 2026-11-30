@@ -5,6 +5,7 @@ class PlanningState(TypedDict, total=False):
     plan: dict[str, Any]
     action: str
     payload: dict[str, Any]
+    memory_snapshot: list[dict[str, str]]
     guide_text: str
     audit: dict[str, Any]
     trace: list[str]

@@ -8,6 +8,7 @@ from agent.planning.implementations.itinerary import (
     ItineraryOutputError,
     generate_itinerary_proposal,
 )
+from service.travel.memory_retrieval import memory_read_enabled
 from service import config
 from service.integrations.travel_amap import amap_available
 from service.utils.model_client import get_model
@@ -60,10 +61,15 @@ def itinerary_agent(state: PlanningState) -> dict:
         if activity["id"] in forced_ids:
             activity["choice"] = "exclude"
     # 同一次排序任务保留首轮输入和失败回复，成功或降级后清空校验重试记录。
-    history = state.get("itinerary_retry_history", [])
+    frozen_preferences = state.get("memory_snapshot")
+    preferences = frozen_preferences if memory_read_enabled() else None
+    # A previous model response may have echoed the now-disabled preference input.
+    history = state.get("itinerary_retry_history", []) if not frozen_preferences or preferences else []
     feedback = state.get("feedback", [])
     try:
-        if history:
+        if preferences:
+            proposal = generate_itinerary_proposal(model_plan, feedback, history=history, memory_snapshot=preferences)
+        elif history:
             proposal = generate_itinerary_proposal(model_plan, feedback, history=history)
         else:
             proposal = generate_itinerary_proposal(model_plan, feedback)
@@ -71,7 +77,9 @@ def itinerary_agent(state: PlanningState) -> dict:
         raise
     except ValueError as exc:
         from service.utils.request_log import log_error
-        log_error(exc, stage="itinerary_agent", attempt=attempts, format_attempt=format_attempts)
+        reason = "行程排序模型回复未通过校验" if preferences else str(exc)
+        failure = ValueError(reason) if preferences else exc
+        log_error(failure, stage="itinerary_agent", attempt=attempts, format_attempt=format_attempts)
         if format_attempts >= 3:
             if state.get("revision_attempts", 0) and (state["plan"]["planning"].get("generation") or {}).get("contract_version") == 3:
                 plan = deepcopy(state["plan"])
@@ -96,9 +104,9 @@ def itinerary_agent(state: PlanningState) -> dict:
                 'message': '排序模型连续三次失败，已按指定日期和原文顺序生成规则草稿，请核对每日安排。'})
             return {'plan': plan, 'attempts': attempts, 'format_attempts': 0,
                     'proposal_error': '', 'itinerary_retry_history': [], 'trace': state['trace'] + ['itinerary_agent']}
-        output = exc.output if isinstance(exc, ItineraryOutputError) else None
-        return {"attempts": attempts, "format_attempts": format_attempts, "proposal_error": str(exc),
-                "itinerary_retry_history": [*history, [output, str(exc)[:1000]]],
+        output = exc.output if isinstance(exc, ItineraryOutputError) and not preferences else None
+        return {"attempts": attempts, "format_attempts": format_attempts, "proposal_error": reason,
+                "itinerary_retry_history": [*history, [output, reason[:1000]]],
                 "trace": state["trace"] + ["itinerary_agent"]}
     plan = draft_itinerary(state["plan"], proposal)
     plan["planning"]["generation"].update(input_hash=state["input_hash"], revisions=attempts - 1, model=get_model())

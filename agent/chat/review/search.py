@@ -42,10 +42,36 @@ from service.mcp.server import amap_compute_route, amap_search_places
 from service.utils.replay_hooks import new_place_ref
 from service.utils.request_log import context as request_context
 
-# 高德地图 POI 类别前缀映射表：用于过滤与用户需求品类不符的无关地点
+# 高德地图 POI 类别前缀映射表（保留常量供兼容引用；当前检索默认不限制高德 POI 分类前缀）
 _CATEGORIES = {"food": ("餐饮",), "attraction": ("风景名胜",), "hotel": ("住宿",)}
 STRICT_WALK_SECONDS = 900
 FALLBACK_WALK_SECONDS = 1500
+TRAVEL_MODE_SPECS = {
+    "walk": {
+        "amap_mode": "WALK",
+        "strict_seconds": STRICT_WALK_SECONDS,
+        "fallback_seconds": FALLBACK_WALK_SECONDS,
+        "strict_minutes": 15,
+        "fallback_minutes": 25,
+        "label": "步行",
+    },
+    "transit": {
+        "amap_mode": "TRANSIT",
+        "strict_seconds": 1800,
+        "fallback_seconds": 2700,
+        "strict_minutes": 30,
+        "fallback_minutes": 45,
+        "label": "公交",
+    },
+    "drive": {
+        "amap_mode": "DRIVE",
+        "strict_seconds": 1200,
+        "fallback_seconds": 2100,
+        "strict_minutes": 20,
+        "fallback_minutes": 35,
+        "label": "打车/驾车",
+    },
+}
 
 
 def normalized_city(value: str) -> str:
@@ -190,21 +216,20 @@ async def search_named_place(request: NamedSearch, destination: str, ledger: Evi
     candidates = []
     for place in result.get("places", ()):
         name, source = place.get("name"), place.get("place_id")
-        # 基础数据健全性检查：必须有名、有上游 ID、有合法经纬度，且排除重复结果
+        # 基础数据健全性检查：必须有名、有上游 ID、有合法经纬度，且排除重复结果（不限制高德 POI 分类前缀）
         if (not isinstance(name, str) or not name.strip() or not isinstance(source, str) or not source.strip()
                 or point(place) is None or source in sources.values()):
             continue
-        # 分类校验：确保 POI 分类包含当前品类的关键词（餐饮/风景名胜/住宿）
-        if not any(isinstance(kind, str) and kind.startswith(_CATEGORIES[request.category])
-                   for kind in place.get("types") or ()):
-            continue
         ref = new_place_ref(source)
         sources[ref] = source
-        candidates.append({"place_id": ref, "name": name, "walk_minutes": None, **place_media(place)})
+        candidates.append({
+            "place_id": ref, "name": name, "walk_minutes": None,
+            "travel_mode": None, "travel_minutes": None, **place_media(place),
+        })
         if len(candidates) == 4:
             break
     if not candidates:
-        raise ToolRejected(ErrorCode.NOT_FOUND, "没有符合指定类型的地点。")
+        raise ToolRejected(ErrorCode.NOT_FOUND, "没有找到符合条件的地点。")
     exact_sources = {place.get("place_id") for place in result.get("places", ())
                      if isinstance(place.get("name"), str) and place["name"].strip() == request.query.strip()}
     exact = [place for place in candidates if place["name"].strip() == request.query.strip()]
@@ -249,11 +274,14 @@ class NearbySearch:
         self.budget = budget
         self.excluded_keywords = excluded_keywords
         self._generic_restaurant = generic_restaurant
+        self.travel_mode = request.travel_mode
+        self._mode_spec = TRAVEL_MODE_SPECS[self.travel_mode]
         self.candidates: dict[str, dict] = {}
         self.sources: dict[str, str] = {}
         self._search_queries: set[str] = set()
-        self._walk_seconds: dict[str, float | None] = {}
-        self.walk_limit_seconds = STRICT_WALK_SECONDS
+        self._route_results: dict[str, tuple[str, float] | None] = {}
+        self.route_limit_seconds = self._mode_spec["strict_seconds"]
+        self.walk_limit_seconds = self.route_limit_seconds
 
     async def check_city(self, place: dict) -> bool:
         """
@@ -315,66 +343,84 @@ class NearbySearch:
             raise ToolRejected(ErrorCode.UPSTREAM_TIMEOUT, "地图搜索暂未取得结果。")
 
         places = result.get("places", ())
-        # 第一遍：严格 15 分钟（900秒）步行核验
+        strict_limit = self._mode_spec["strict_seconds"]
+        fallback_limit = self._mode_spec["fallback_seconds"]
+        # 第一遍：按当前出行方式严格时长核验（步行 15m / 公交 30m / 打车 20m）
         for place in places:
-            await self._verify_place(place, max_walk_seconds=STRICT_WALK_SECONDS)
+            await self._verify_place(place, max_route_seconds=strict_limit)
             if len(self.candidates) >= self.request.candidate_count:
                 return
 
-        # 兜底第二遍：若 15 分钟内无任何可用地点，放宽至 25 分钟（1500秒）避免景区附近无结果
+        # 兜底第二遍：若严格时长内无可用候选，自动放宽至兜底时长（步行 25m / 公交 45m / 打车 35m）
         if not self.candidates:
-            self.walk_limit_seconds = FALLBACK_WALK_SECONDS
+            self.route_limit_seconds = fallback_limit
+            self.walk_limit_seconds = fallback_limit
             for place in places:
-                await self._verify_place(place, max_walk_seconds=FALLBACK_WALK_SECONDS)
+                await self._verify_place(place, max_route_seconds=fallback_limit)
                 if len(self.candidates) >= self.request.candidate_count:
                     break
 
-    async def _verify_place(self, place: dict, *, max_walk_seconds: int = STRICT_WALK_SECONDS) -> None:
+    async def _compute_duration(self, coordinates: tuple[float, float], amap_mode: str) -> float | None:
+        route = await map_call(
+            self.budget, retry_amap_call, amap_compute_route,
+            f"{self.anchor[0]},{self.anchor[1]}",
+            f"{coordinates[0]},{coordinates[1]}",
+            travel_mode=amap_mode,
+        )
+        if route.get("success"):
+            try:
+                return float(str(route["duration"]).removesuffix("s"))
+            except (KeyError, TypeError, ValueError):
+                return None
+        return None
+
+    async def _verify_place(self, place: dict, *, max_route_seconds: int = STRICT_WALK_SECONDS) -> None:
         coordinates = point(place)
-        city, name, upstream_id, types = (place.get(key) for key in ("cityname", "name", "place_id", "types"))
+        city, name, upstream_id = (place.get(key) for key in ("cityname", "name", "place_id"))
+        dist = distance_meters(self.anchor, coordinates) if coordinates is not None else float("inf")
         if (
             coordinates is None or not isinstance(city, str)
             or normalized_city(city) != normalized_city(self.request.city)
             or not isinstance(upstream_id, str) or not upstream_id or upstream_id in self.sources.values()
-            or not isinstance(name, str) or not name.strip() or not isinstance(types, list)
+            or not isinstance(name, str) or not name.strip()
             or any(word in name for word in self.excluded_keywords)
-            or not any(isinstance(kind, str) and kind.startswith(_CATEGORIES[self.request.category]) for kind in types)
-            or distance_meters(self.anchor, coordinates) > self.request.radius_meters
+            or dist > self.request.radius_meters
         ):
             return
-        if upstream_id not in self._walk_seconds:
-            route = await map_call(
-                self.budget, retry_amap_call, amap_compute_route,
-                f"{self.anchor[0]},{self.anchor[1]}",
-                f"{coordinates[0]},{coordinates[1]}",
-                travel_mode="WALK",
-            )
-            seconds = None
-            if route.get("success"):
-                try:
-                    seconds = float(str(route["duration"]).removesuffix("s"))
-                except (KeyError, TypeError, ValueError):
-                    pass
-            self._walk_seconds[upstream_id] = seconds
-        seconds = self._walk_seconds[upstream_id]
-        if seconds is None or not 0 <= seconds <= max_walk_seconds:
+        if upstream_id not in self._route_results:
+            actual_mode = self.travel_mode
+            seconds = await self._compute_duration(coordinates, self._mode_spec["amap_mode"])
+            # 公交模式下极近距离（<=1km）高德可能无公交方案，自动回退步行测算避免误杀近处地点
+            if seconds is None and self.travel_mode == "transit" and dist <= 1000:
+                seconds = await self._compute_duration(coordinates, "WALK")
+                if seconds is not None:
+                    actual_mode = "walk"
+            self._route_results[upstream_id] = (actual_mode, seconds) if seconds is not None else None
+        cached = self._route_results[upstream_id]
+        if cached is None:
+            return
+        actual_mode, seconds = cached
+        if not 0 <= seconds <= max_route_seconds:
             return
 
+        minutes = math.ceil(seconds / 60)
         place_id = new_place_ref(upstream_id)
         self.sources[place_id] = upstream_id
         cost = place.get("cost_per_person")
         self.candidates[place_id] = {
             "place_id": place_id,
             "name": name,
-            "walk_minutes": math.ceil(seconds / 60),
+            "walk_minutes": minutes if actual_mode == "walk" else None,
+            "travel_mode": actual_mode,
+            "travel_minutes": minutes,
             "cost_per_person": cost if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0 else None,
             **place_media(place),
         }
 
     def walk(self, arguments: dict, _) -> dict | ToolResult:
         """
-        查询本任务内已核验候选的步行耗时（工具 estimate_review_walk 的实现）。
-        
+        查询本任务内已核验候选的通勤耗时（工具 estimate_review_walk 的实现）。
+
         只能查询当前任务已经测算过的候选，防止模型虚构其他地点 ID。
         """
         if arguments["plan_version"] != self.request.plan_version:
@@ -383,4 +429,9 @@ class NearbySearch:
         candidate = self.candidates.get(arguments["place_id"])
         if candidate is None:
             raise ToolRejected(ErrorCode.NOT_FOUND, "该地点不属于当前搜索。")
-        return {"place_id": candidate["place_id"], "walk_minutes": candidate["walk_minutes"]}
+        return {
+            "place_id": candidate["place_id"],
+            "walk_minutes": candidate["walk_minutes"],
+            "travel_mode": candidate["travel_mode"],
+            "travel_minutes": candidate["travel_minutes"],
+        }

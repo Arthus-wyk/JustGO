@@ -415,7 +415,7 @@ def delete_plan(plan_id: str) -> tuple[int | None, dict[str, Any] | None]:
     return deleted, None
 
 
-def connect(database: str | None = DB_NAME):
+def connect(database: str | None = DB_NAME, *, timeout: float | None = None):
     try:
         import pymysql
         from pymysql.cursors import DictCursor
@@ -425,6 +425,7 @@ def connect(database: str | None = DB_NAME):
             "`uv sync` or `pip install pymysql`."
         ) from exc
 
+    socket_timeout = DB_CONNECT_TIMEOUT_SECONDS if timeout is None else min(timeout, DB_CONNECT_TIMEOUT_SECONDS)
     return pymysql.connect(
         host=DB_HOST,
         port=DB_PORT,
@@ -434,9 +435,9 @@ def connect(database: str | None = DB_NAME):
         charset=_validated_charset(),
         cursorclass=DictCursor,
         autocommit=True,
-        connect_timeout=DB_CONNECT_TIMEOUT_SECONDS,
-        read_timeout=DB_CONNECT_TIMEOUT_SECONDS,
-        write_timeout=DB_CONNECT_TIMEOUT_SECONDS,
+        connect_timeout=socket_timeout,
+        read_timeout=socket_timeout,
+        write_timeout=socket_timeout,
     )
 
 
